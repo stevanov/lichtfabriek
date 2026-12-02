@@ -1,7 +1,10 @@
-"""console entry point: python -m console"""
+"""Development server: python -m console (http://localhost:5001).
 
-from console.app import _bootstrap_admin, app
+For anything real, run it under gunicorn as the Docker image does:
+gunicorn --workers 1 --threads 8 --no-control-socket console.wsgi:app
+"""
+
+from console.app import create_app
 
 if __name__ == "__main__":
-    _bootstrap_admin()
-    app.run(host="0.0.0.0", port=5001)
+    create_app().run(host="127.0.0.1", port=5001)

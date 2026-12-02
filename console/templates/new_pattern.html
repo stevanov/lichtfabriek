@@ -1,32 +1,33 @@
 {% extends "base.html" %}
 {% block title %}{{ t('New pattern') }} — Lichtfabriek{% endblock %}
 {% block content %}
-<div class="panel" style="max-width:960px;">
+<div class="panel wide">
   <h1>{{ t('New pattern') }}</h1>
-  <p class="muted">{{ t("A pattern is a sequence of steps. Each step runs for its duration, and each cube can use its own primitive. Cubes you don't set keep their previous step's look (first step = off). Publishing activates it on the cubes immediately.") }}</p>
+  <p class="muted">{{ t("A pattern is a sequence of steps that repeats. Each step lasts for its duration, and each cube runs its own primitive. A cube set to (keep) carries on with what it showed in the step before; in the first step that means off. Publishing puts the pattern on the cubes at once.") }}</p>
 
   <div class="editor-layout">
     <div class="editor-col">
       <form method="post" id="pattern-form">
-        <input type="hidden" name="_csrf" value="{{ session.get('csrf','') }}">
-        <label>{{ t('Title') }}</label>
-        <input name="title" placeholder="{{ t('e.g. Sinterklaas 2026') }}" required>
-        <label>{{ t('Description') }}</label>
-        <textarea name="description" rows="2" placeholder="{{ t('What it looks like, when to use it') }}"></textarea>
+        <input type="hidden" name="_csrf" value="{{ csrf_token() }}">
+        <label for="title">{{ t('Title') }}</label>
+        <input id="title" name="title" value="{{ title }}" maxlength="{{ max_title }}" placeholder="{{ t('e.g. Sinterklaas 2026') }}" required>
+        <label for="description">{{ t('Description') }}</label>
+        <textarea id="description" name="description" rows="2" maxlength="{{ max_description }}" placeholder="{{ t('What it looks like, when to use it') }}">{{ description }}</textarea>
         <input type="hidden" name="steps" id="steps-field" value="">
 
         <div id="steps-editor"></div>
         <button type="button" class="secondary" id="add-step">{{ t('+ Add step') }}</button>
 
-        <div style="margin-top:16px;">
+        <div class="below">
           <button type="submit" id="publish-btn">{{ t('Publish') }}</button>
           <span class="muted" id="seq-status"></span>
         </div>
       </form>
+      <noscript><p class="flash error">{{ t('The pattern editor needs JavaScript.') }}</p></noscript>
     </div>
 
     <div class="rig-col">
-      <div class="viz-board" title="{{ t('LED sign board (SPEC §C)') }}">
+      <div class="viz-board" title="{{ t('LED sign board') }}">
         <svg class="hammer-svg" viewBox="30 5 200 205" role="img" aria-hidden="true">
           <rect x="40" y="20" width="160" height="170" fill="#111"/>
           <path d="M70 128 L190 128 L190 140 L155 146 L165 172 L185 172 L185 182 L85 182 L85 172 L105 172 L115 146 L90 140 Z"
@@ -35,7 +36,7 @@
             <line x1="170" y1="118" x2="170" y2="66" stroke="#cfe8f5" stroke-width="1.5"/>
             <rect x="156" y="50" width="28" height="18" fill="none" stroke="#cfe8f5" stroke-width="1.5"/>
           </g>
-          <g id="spark-g" style="opacity:0" stroke="#ffd98a" stroke-width="1.5" stroke-linecap="round">
+          <g id="spark-g" opacity="0" stroke="#ffd98a" stroke-width="1.5" stroke-linecap="round">
             <line x1="100" y1="112" x2="88" y2="98"/>
             <line x1="106" y1="110" x2="102" y2="92"/>
             <line x1="94" y1="114" x2="80" y2="106"/>
@@ -43,302 +44,50 @@
         </svg>
       </div>
       <div class="viz-sign">
-        <span class="sign-lamp" id="sign-anvil" title="{{ t('anvil — always on') }}">▲</span>
-        <span class="sign-lamp" id="sign-s1" title="{{ t('hammer raised') }}">1</span>
-        <span class="sign-lamp" id="sign-s2" title="{{ t('hammer mid-swing') }}">2</span>
-        <span class="sign-lamp" id="sign-s3" title="{{ t('hammer impact') }}">3</span>
-        <span class="sign-lamp" id="sign-spark" title="{{ t('sparks') }}">✦</span>
+        <span class="sign-lamp" data-sign="0" title="{{ t('anvil, always on') }}">▲</span>
+        <span class="sign-lamp" data-sign="1" title="{{ t('hammer raised') }}">1</span>
+        <span class="sign-lamp" data-sign="2" title="{{ t('hammer mid-swing') }}">2</span>
+        <span class="sign-lamp" data-sign="3" title="{{ t('hammer on the anvil') }}">3</span>
+        <span class="sign-lamp" data-sign="4" title="{{ t('sparks') }}">✦</span>
         <span class="muted">{{ t('sign') }}</span>
       </div>
       <div class="viz-cubes">
-        <div class="cube" id="cube0">{{ t('cube 1') }}</div>
-        <div class="cube" id="cube1">{{ t('cube 2') }}</div>
-        <div class="cube" id="cube2">{{ t('cube 3') }}</div>
+        <div class="cube" data-cube="0">{{ t('cube 1') }}</div>
+        <div class="cube" data-cube="1">{{ t('cube 2') }}</div>
+        <div class="cube" data-cube="2">{{ t('cube 3') }}</div>
       </div>
+      <p class="muted center">{{ t('cube 1 is the top tank') }}</p>
     </div>
   </div>
 </div>
 
-<div class="panel" style="max-width:960px; margin-top:16px;">
+<div class="panel wide">
   <h2>{{ t('Primitive reference') }}</h2>
-  <p class="muted">{{ t('What each primitive does, and which controls apply.') }}</p>
   <table class="prim-table">
-    <tr><th>{{ t('primitive') }}</th><th>{{ t('what it does') }}</th><th>{{ t('color') }}</th><th>{{ t('brightness') }}</th><th>{{ t('speed') }}</th></tr>
-    <tr><td><strong>static</strong></td><td>{{ t('A single fixed color, stays on.') }}</td><td class="y">{{ t('yes') }}</td><td class="y">{{ t('yes') }}</td><td class="n">—</td></tr>
-    <tr><td><strong>rainbow</strong></td><td>{{ t('Continuously cycles through all hues (the classic rainbow).') }}</td><td class="n">—</td><td class="y">{{ t('yes') }}</td><td class="y">{{ t('yes') }}</td></tr>
-    <tr><td><strong>pulse</strong></td><td>{{ t('Breathing effect: steps through colors, each gently pulsing in intensity.') }}</td><td class="n">{{ t('built-in') }}</td><td class="y">{{ t('yes') }}</td><td class="y">{{ t('yes') }}</td></tr>
-    <tr><td><strong>fade</strong></td><td>{{ t('Smoothly fades from one color to the next and back.') }}</td><td class="n">{{ t('built-in') }}</td><td class="y">{{ t('yes') }}</td><td class="y">{{ t('yes') }}</td></tr>
-    <tr><td><strong>chase</strong></td><td>{{ t('Flashing chase effect (blinks on a single cube; sweeps in a sequence).') }}</td><td class="y">{{ t('yes') }}</td><td class="y">{{ t('yes') }}</td><td class="y">{{ t('yes') }}</td></tr>
-    <tr><td><strong>holiday</strong></td><td>{{ t('Warm festive glow that gently breathes (reddish-gold).') }}</td><td class="n">{{ t('built-in') }}</td><td class="y">{{ t('yes') }}</td><td class="y">{{ t('yes') }}</td></tr>
-    <tr><td><strong>random</strong></td><td>{{ t('Jumps to a new random color at a steady rate.') }}</td><td class="n">—</td><td class="y">{{ t('yes') }}</td><td class="y">{{ t('yes') }}</td></tr>
-    <tr><td><strong>fire</strong></td><td>{{ t('Flickering orange-red like a real flame.') }}</td><td class="n">—</td><td class="y">{{ t('yes') }}</td><td class="y">{{ t('yes') }}</td></tr>
-    <tr><td><strong>sparkle</strong></td><td>{{ t('Mostly dark, with brief flashes in random colors (twinkle).') }}</td><td class="n">{{ t('random') }}</td><td class="y">{{ t('yes') }}</td><td class="y">{{ t('yes') }}</td></tr>
-    <tr><td><strong>huesweep</strong></td><td>{{ t('Slow, smooth sweep through the color wheel.') }}</td><td class="n">—</td><td class="y">{{ t('yes') }}</td><td class="y">{{ t('yes') }}</td></tr>
-    <tr><td><strong>sine</strong></td><td>{{ t('Smooth oscillation between two colors (red ↔ blue by default).') }}</td><td class="n">{{ t('built-in') }}</td><td class="y">{{ t('yes') }}</td><td class="y">{{ t('yes') }}</td></tr>
-    <tr><td><strong>strobe</strong></td><td>{{ t('Hard on/off strobe of your chosen color (capped below 3 Hz).') }}</td><td class="y">{{ t('yes') }}</td><td class="y">{{ t('yes') }}</td><td class="y">{{ t('yes') }}</td></tr>
-    <tr><td><strong>police</strong></td><td>{{ t('Alternating red ↔ blue, like an emergency light.') }}</td><td class="n">{{ t('built-in') }}</td><td class="y">{{ t('yes') }}</td><td class="y">{{ t('yes') }}</td></tr>
-    <tr><td><strong>knight</strong></td><td>{{ t('Knight-Rider style scanning light (blinks on one cube; with per-cube offsets it sweeps across the stack).') }}</td><td class="y">{{ t('yes') }}</td><td class="y">{{ t('yes') }}</td><td class="y">{{ t('yes') }}</td></tr>
-    <tr><td><strong>off</strong></td><td>{{ t('Turns the cube off (black).') }}</td><td class="n">—</td><td class="n">—</td><td class="n">—</td></tr>
+    <tr><th>{{ t('primitive') }}</th><th>{{ t('what it does') }}</th><th>{{ t('color') }}</th><th>{{ t('speed') }}</th></tr>
+    {% for name, doc, colors, moving, seeded in docs %}
+    <tr>
+      <td><strong>{{ name }}</strong></td>
+      <td>{{ t(doc) }}</td>
+      {% if colors == 'one' %}<td class="yes">{{ t('yours') }}</td>
+      {% elif colors %}<td class="no">{{ t('built-in') }}</td>
+      {% elif seeded %}<td class="no">{{ t('random') }}</td>
+      {% else %}<td class="no">—</td>{% endif %}
+      <td class="{{ 'yes' if moving else 'no' }}">{{ t('yes') if moving else '—' }}</td>
+    </tr>
+    {% endfor %}
   </table>
-  <p class="muted" style="white-space:pre-line">{{ t('• color: your chosen color (single-color primitives).\n  • brightness 0–1, speed 1 = normal, 2 = twice as fast, 0.5 = half speed.\n  • offset: phase shift as a fraction of one animation cycle — 0 = in sync; 0.5 = half a cycle out of phase; stagger cubes (0 / 0.33 / 0.66) to make knight/chase/rainbow sweep across the stack.\n  • built-in = the primitive uses its own fixed palette.') }}</p>
+  <ul class="muted">
+    <li>{{ t('color: the color picker works for primitives with one color of your choice; the others use their own palette.') }}</li>
+    <li>{{ t('brightness: 0 is off, 1 is full.') }}</li>
+    <li>{{ t('speed: 1 is the normal pace, 2 twice as fast, 0.5 half as fast. At the top of the slider every primitive still stays under three flashes per second.') }}</li>
+    <li>{{ t('offset: shifts a cube within its cycle. 0 is in step, 0.5 is half a cycle apart. Give the cubes 0 / 0.33 / 0.66 and chase, knight or rainbow runs along the stack.') }}</li>
+  </ul>
 </div>
 
+<script type="application/json" id="editor-data">{{ editor_data | tojson }}</script>
+{% endblock %}
+{% block scripts %}
 <script src="{{ url_for('static', filename='viz.js') }}"></script>
-<script>
-const PRIMITIVES = {{ primitives | tojson }};
-
-// ---- step model in the editor ----
-let steps = [{ duration_s: 5, cubes: {0:{primitive:'rainbow',params:{}},1:null,2:null} }];
-
-// i18n (alpha4): server-rendered translations for the editor strings
-const T = {{ tjs | tojson }};
-
-// primitives that use exactly ONE color -> the color picker is meaningful.
-// multi-color (sparkle/pulse/fade/sine/police) and hue-based/fixed (rainbow,
-// holiday, random, fire, huesweep, off) primitives ignore a single
-// `colors[0]` or would break on it, so the picker stays disabled for them
-// (engine defaults apply).
-const ONE_COLOR = new Set(['static', 'strobe', 'chase', 'knight']);
-
-function cubeInputs(idx) {
-  const cube = steps[idx];
-  let rows = '';
-  for (let ci=0; ci<3; ci++) {
-    const spec = cube.cubes[ci];
-    const bright = spec && spec.params.brightness != null ? spec.params.brightness : 1;
-    const speed = spec && spec.params.speed != null ? spec.params.speed : 1;
-    const offset = spec && spec.params.offset != null ? spec.params.offset : 0;
-    const color = spec && spec.params.colors && spec.params.colors[0]
-      ? spec.params.colors[0] : [255, 255, 255];
-    const hex = '#' + color.slice(0,3).map(v => Math.round(v).toString(16).padStart(2,'0')).join('');
-    const useColor = spec && ONE_COLOR.has(spec.primitive);
-    const dis = spec ? '' : 'disabled';  // (keep) rows have nothing to tune
-    rows += `<div class="cube-row" data-cube="${ci}">
-      <span class="cube-label">${T['cube '+(ci+1)]}</span>
-      <select onchange="onPrim(${idx},${ci},this)">
-        <option value="">${T['(keep)']}</option>
-        ${PRIMITIVES.map(p=>`<option value="${p}" ${spec&&spec.primitive===p?'selected':''}>${p}</option>`).join('')}
-      </select>
-      <span class="color-wrap" title="${useColor ? T['color (single-color primitive)'] : T['color picker only for single-color primitives (static, strobe, chase, knight)']}">
-        <input type="color" value="${hex}" ${useColor ? '' : 'disabled'} oninput="onColor(${idx},${ci},this)">
-      </span>
-      <span class="slider-wrap" title="${T['brightness: 0 = off, 1 = full']}">
-        <input type="range" min="0" max="1" step="0.05" value="${bright}" ${dis}
-               oninput="onBright(${idx},${ci},this)">
-        <output class="slider-val">${bright}</output>
-      </span>
-      <span class="slider-wrap" title="${T['speed: 0.1 = slow, 3 = fast']}">
-        <input type="range" min="0.1" max="3" step="0.1" value="${speed}" ${dis}
-               oninput="onSpeed(${idx},${ci},this)">
-        <output class="slider-val">${speed}</output>
-      </span>
-      <span class="slider-wrap" title="${T['offset: phase shift as a fraction of one animation cycle (0 = in sync; 0.5 = half a cycle out of phase; stagger cubes e.g. 0 / 0.33 / 0.66 for a sweep)']}">
-        <input type="range" min="0" max="1" step="0.01" value="${offset}" ${dis}
-               oninput="onOffset(${idx},${ci},this)">
-        <output class="slider-val">${offset}</output>
-      </span>
-    </div>`;
-  }
-  return rows;
-}
-
-function renderEditor() {
-  const el = document.getElementById('steps-editor');
-  el.innerHTML = steps.map((s,i)=>`
-    <div class="step-card">
-      <div class="step-head">
-        <strong>${T['Step {n}'].replace('{n}', i+1)}</strong>
-        <label class="muted">${T['duration (s)']}</label>
-        <input type="number" step="0.5" min="0.5" value="${s.duration_s}" style="width:80px"
-               oninput="onDur(${i},this)">
-        <button type="button" class="secondary" onclick="rmStep(${i})">×</button>
-      </div>
-      <div class="cube-head">
-        <span class="cube-label">${T.cube}</span>
-        <span>${T.primitive}</span>
-        <span class="color-wrap">${T.color}</span>
-        <span class="slider-wrap">${T.brightness}</span>
-        <span class="slider-wrap">${T.speed}</span>
-        <span class="slider-wrap">${T.offset}</span>
-      </div>
-      ${cubeInputs(i)}
-    </div>`).join('');
-}
-
-function stepsJson() {
-  // drop empty (keep) rows: null
-  return steps.map(s => ({
-    duration_s: +s.duration_s,
-    cubes: Object.fromEntries(Object.entries(s.cubes).map(([k,v])=>[k, v&&v.primitive?{primitive:v.primitive, params:v.params}:null])),
-  }));
-}
-
-function onPrim(i, ci, sel) {
-  if (!sel.value) { steps[i].cubes[ci] = null; }
-  else {
-    const prev = steps[i].cubes[ci] && steps[i].cubes[ci].params || {};
-    // keep the cube's existing speed/brightness/offset when switching primitive
-    const params = { brightness: 1.0, speed: 1.0, offset: 0.0, ...prev };
-    if (!ONE_COLOR.has(sel.value)) {
-      // multi-color / hue-based primitives use their own color sets
-      delete params.colors;
-    }
-    steps[i].cubes[ci] = { primitive: sel.value, params };
-  }
-  renderEditor();  // refresh sliders/color to the new primitive's defaults
-}
-function onColor(i, ci, inp) {
-  const spec = steps[i].cubes[ci];
-  if (!spec) return;
-  const h = inp.value.slice(1);
-  const rgb = [0, 2, 4].map(k => parseInt(h.slice(k, k+2), 16));
-  spec.params.colors = [rgb];
-}
-function onBright(i, ci, inp) {
-  const spec = steps[i].cubes[ci];
-  if (spec) spec.params.brightness = +inp.value;
-  const out = inp.closest('.slider-wrap').querySelector('.slider-val');
-  if (out) out.textContent = inp.value;
-}
-function onSpeed(i, ci, inp) {
-  const spec = steps[i].cubes[ci];
-  if (spec) spec.params.speed = +inp.value;
-  const out = inp.closest('.slider-wrap').querySelector('.slider-val');
-  if (out) out.textContent = inp.value;
-}
-function onOffset(i, ci, inp) {
-  const spec = steps[i].cubes[ci];
-  if (spec) spec.params.offset = +inp.value;
-  const out = inp.closest('.slider-wrap').querySelector('.slider-val');
-  if (out) out.textContent = inp.value;
-}
-function onDur(i, inp) { steps[i].duration_s = +inp.value; }
-function rmStep(i) { steps.splice(i,1); if(!steps.length) steps=[{duration_s:5,cubes:{0:{primitive:'rainbow',params:{}},1:null,2:null}}]; renderEditor(); }
-
-document.getElementById('add-step').onclick = () => {
-  steps.push({ duration_s: 5, cubes: {0:null,1:null,2:null} });
-  renderEditor();
-};
-
-// ---- visualizer (T19): run the sequence live ----
-let t0 = performance.now()/1000;
-
-// Sign hammer geometry (SPEC §C): the hammer pivots around the BOTTOM end of
-// its handle (SVG point 170,118, right side of the anvil top); the head is
-// the upper end and swings counterclockwise from straight up to pointing
-// left. Rotation is stepped (jumps, no in-between frames) around that pivot.
-const SIGN_PIVOT = [170, 118];
-
-function updateSign(t) {
-  // fixed hammer loop (mirror kubusd/scheduler.py):
-  // raised → mid-swing → impact → impact+sparks → impact(no sparks)
-  // → JUMP back to raised. Cycle ≈3s; board never goes dark.
-  const cyc = t % 3.0;
-  const RAISE = 1.2, SWING = 0.5, IMPACT = 0.4, SPARK = 0.5;
-  const impStart = RAISE + SWING, sparkStart = impStart + IMPACT;
-  const on = id => document.getElementById(id).classList;
-  on('sign-anvil').add('on'); // always on
-  on('sign-s1').toggle('on', cyc < RAISE);
-  on('sign-s2').toggle('on', cyc >= RAISE && cyc < impStart);
-  on('sign-s3').toggle('on', cyc >= impStart);
-  const sparking = cyc >= sparkStart && cyc < sparkStart + SPARK;
-  on('sign-spark').toggle('on', sparking);
-
-  // animate the SVG hammer: 0° raised, −45° mid-swing, −90° impact (pointing
-  // left), snapped — no gradual lift (matches scheduler step behaviour)
-  let deg = 0;
-  if (cyc >= RAISE && cyc < impStart) deg = -45;
-  else if (cyc >= impStart) deg = -90;
-  const hg = document.getElementById('hammer-g');
-  if (hg) hg.setAttribute('transform', `rotate(${deg} ${SIGN_PIVOT[0]} ${SIGN_PIVOT[1]})`);
-  const sg = document.getElementById('spark-g');
-  if (sg) sg.style.opacity = sparking ? '1' : '0';
-}
-
-function applyVisual(t) {
-  updateSign(t);  // sign runs on its own clock, independent of cube steps
-  const seq = stepsJson();
-  const total = seq.reduce((a,s)=>a+s.duration_s,0) || 1;
-  let tt = t % total;
-  // simulate persistence from off across steps up to tt (V21): a cube not
-  // named in a step keeps the previous step's primitive
-  const st = [{p:'off',params:{}},{p:'off',params:{}},{p:'off',params:{}}];
-  let rem = tt, tIn = 0;
-  for (const s of seq) {
-    for (let ci=0; ci<3; ci++) {
-      const spec = s.cubes[ci];
-      if (spec && spec.primitive) st[ci] = {p:spec.primitive, params:spec.params||{}};
-    }
-    if (rem < s.duration_s) { tIn = rem; break; }
-    rem -= s.duration_s;
-  }
-  for (let ci=0; ci<3; ci++) {
-    const color = (PRIMS[st[ci].p]||PRIMS.off)(tIn, st[ci].params);
-    document.getElementById('cube'+ci).style.background =
-      `rgb(${Math.round(color[0]*255)},${Math.round(color[1]*255)},${Math.round(color[2]*255)})`;
-  }
-}
-
-function vizLoop() {
-  const t = performance.now()/1000 - t0;
-  applyVisual(t);
-  requestAnimationFrame(vizLoop);
-}
-
-document.getElementById('pattern-form').onsubmit = () => {
-  document.getElementById('steps-field').value = JSON.stringify(stepsJson());
-  return true;
-};
-document.getElementById('seq-status').textContent =
-  `${PRIMITIVES.length} ${T['primitives available']}`;
-renderEditor();
-vizLoop();
-</script>
-
-<style>
-/* two-column editor: step editor left, physical rig (sign board + cube
-   stack) right — matches the real layout (docs/sign-layout.svg) */
-.editor-layout { display:flex; gap:32px; align-items:flex-start;
-                 margin-top:18px; }
-.editor-col { flex:1 1 auto; min-width:0; }
-.rig-col { flex:0 0 auto; display:flex; flex-direction:column;
-           align-items:center; gap:12px; }
-.viz-board { background:#000; border:1px solid var(--border); border-radius:10px;
-             padding:6px; }
-.hammer-svg { width:120px; height:auto; display:block; }
-#hammer-g { transition: transform 0.05s linear; }
-#spark-g { transition: opacity 0.05s linear; }
-.viz-sign { display:flex; gap:6px; align-items:center; justify-content:center; }
-.sign-lamp { width:30px; height:30px; border-radius:50%; background:#222; color:#666;
-             display:flex; align-items:center; justify-content:center; font-size:13px;
-             font-weight:700; }
-.sign-lamp.on { background:#ffdd66; color:#222; }
-/* IBC tanks are literal cubes — equal sides (1 m³) */
-.viz-cubes { display:flex; flex-direction:column; gap:8px; }
-.cube { width:96px; height:96px; border-radius:8px; background:#111;
-        color:#fff; display:flex; align-items:center; justify-content:center;
-        font-size:12px; border:1px solid var(--border);
-        transition: background 0.08s linear; }
-.step-card { border:1px solid var(--border); border-radius:8px; padding:12px; margin-bottom:10px; }
-.step-head { display:flex; gap:10px; align-items:center; margin-bottom:8px; }
-.cube-head, .cube-row { display:grid; grid-template-columns: 64px 110px 44px 1fr 1fr 1fr;
-                        gap:10px; align-items:center; margin-bottom:6px; }
-.cube-head { color:var(--muted); font-size:12px; text-transform:uppercase;
-             letter-spacing:.03em; margin-bottom:4px; }
-.cube-label { color:var(--muted); font-size:13px; }
-.cube-row select { width:100%; margin:0; }
-.color-wrap { display:flex; align-items:center; justify-content:center; }
-.color-wrap input[type=color] { width:100%; height:28px; padding:0; border:1px solid var(--border);
-                                border-radius:4px; background:none; cursor:pointer; }
-.color-wrap input[type=color]:disabled { opacity:.25; cursor:not-allowed; }
-.slider-wrap { display:flex; align-items:center; gap:8px; }
-.slider-wrap input[type=range] { flex:1 1 auto; min-width:0; margin:0; }
-.slider-val { font-size:12px; color:var(--muted); min-width:2.4em; text-align:right; }
-.prim-table { width:100%; border-collapse:collapse; margin-top:8px; }
-.prim-table th, .prim-table td { text-align:left; padding:5px 10px; border-bottom:1px solid var(--border);
-                                 vertical-align:top; }
-.prim-table th { color:var(--muted); font-size:12px; text-transform:uppercase; letter-spacing:.03em; }
-.prim-table td.y { color:#3c9; font-weight:600; }
-.prim-table td.n { color:var(--muted); }
-</style>
+<script src="{{ url_for('static', filename='editor.js') }}"></script>
 {% endblock %}

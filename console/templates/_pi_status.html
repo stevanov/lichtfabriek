@@ -1,0 +1,9 @@
+<div class="pi-status {{ pi_view.level }}" id="pi-status" data-url="{{ url_for('ui.status_json') }}">
+  <span class="dot"></span>
+  <div>
+    <div id="pi-status-text">{{ pi_view.headline }}</div>
+    <ul class="muted" id="pi-status-notes">
+      {%- for note in pi_view.notes %}<li>{{ note }}</li>{% endfor -%}
+    </ul>
+  </div>
+</div>

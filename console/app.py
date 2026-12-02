@@ -1,440 +1,655 @@
-"""console Flask app: auth, patterns, admin, publish (V6, V7, V11, V18, V19)."""
+"""console Flask app: accounts, patterns, admin, publishing (V6, V7, V11, V18, V19).
+
+`create_app()` builds the app; nothing happens at import time. All access
+control is in one place, `_guard`, which runs before every request.
+"""
 
 from __future__ import annotations
 
-import functools
+import json
+import logging
+import re
 import secrets
 import time
+from datetime import datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
+from urllib.parse import urlsplit
 
 from flask import (
-    Flask, abort, flash, g, redirect, render_template, request, session, url_for,
+    Blueprint, Flask, abort, current_app, flash, g, jsonify, redirect,
+    render_template, request, session, url_for,
 )
 
-from console import i18n
+from console import i18n, passwords
 from console.config import Config
 from console.db import ConsoleDB
-from console.publisher import Publisher
-from shared import schema
-from shared.crypto import new_key
+from console.publisher import NotConnected, Publisher, PublishError, TooLarge, Unconfirmed
+from console.ratelimit import RateLimiter
+from shared import animation, schema
+from shared.version import release_version
 
-app = Flask(__name__)
-cfg = Config(dotenv=Path(__file__).parent / ".env")
-cfg.validate()
-app.secret_key = cfg.secret_key
-# cookie hardening (review 2026-11-26): SameSite=Lax blocks cross-site POSTs
-# carrying the session cookie; HttpOnly is Flask's default
-app.config["SESSION_COOKIE_SAMESITE"] = "Lax"
-# i18n (alpha4): lightweight dict catalog, EN default (SPEC §C — console only)
-app.jinja_env.globals["t"] = i18n.t
+log = logging.getLogger("console")
 
-db = ConsoleDB(cfg.sqlite_path)
-publisher = Publisher(cfg, db)
+bp = Blueprint("ui", __name__)
 
+MAX_TITLE = 80
+MAX_DESCRIPTION = 500
+MAX_REQUEST_BYTES = 256 * 1024
+PI_OFFLINE_AFTER = 3.0  # missed status intervals before the Pi counts as offline
 
-@app.template_filter("ctime")
-def ctime_filter(ts: float) -> str:
-    import time as _time
-
-    return _time.strftime("%Y-%m-%d %H:%M", _time.localtime(ts))
+_USERNAME_RE = re.compile(r"^[A-Za-z0-9_.-]{1,32}$")
+_PUBLIC = {"ui.login", "ui.set_lang", "ui.healthz", "static"}
+_ALWAYS_ALLOWED = {"ui.change_password", "ui.logout"}  # with a forced password change
+_RATE_LIMITED = {"ui.login", "ui.new_pattern", "ui.activate", "ui.delete_pattern",
+                 "ui.revoke", "ui.admin_sign"}
 
 
-@app.before_request
-def _csrf_protect():
-    """CSRF (review 2026-11-26): every POST must carry the session-bound
-    token. No new dependency — the token lives in the signed session and is
-    rendered into every form as a hidden input."""
-    if request.method == "POST":
-        token = session.get("csrf")
-        if not token or request.form.get("_csrf") != token:
-            app.logger.warning("CSRF reject %s %s from %s",
-                               request.method, request.path, request.remote_addr)
-            abort(400)
-    else:
-        session.setdefault("csrf", secrets.token_hex(16))
+def create_app(cfg: Config | None = None, db: ConsoleDB | None = None,
+               publisher=None) -> Flask:
+    """Build the console. Tests pass their own config, database and a fake
+    publisher; in production everything comes from the environment."""
+    if cfg is None:
+        cfg = Config.from_env(Path(__file__).parent / ".env")
+    cfg.validate()
+    app = Flask(__name__)
+    app.config.update(
+        SECRET_KEY=cfg.secret_key,
+        SESSION_COOKIE_SAMESITE="Lax",
+        SESSION_COOKIE_HTTPONLY=True,
+        SESSION_COOKIE_SECURE=cfg.cookie_secure,
+        PERMANENT_SESSION_LIFETIME=timedelta(hours=cfg.session_hours),
+        MAX_CONTENT_LENGTH=MAX_REQUEST_BYTES,
+    )
+    if db is None:
+        db = ConsoleDB(cfg.sqlite_path, iterations=cfg.password_iterations)
+    if publisher is None:
+        publisher = Publisher(cfg, db)
+        publisher.start()
+    app.extensions["lichtfabriek"] = SimpleNamespace(
+        cfg=cfg, db=db, publisher=publisher,
+        limiter=RateLimiter(cfg.rate_limit_per_minute),
+        version=release_version())
+    if db.get_user("admin") is None:
+        # first admin from ADMIN_PASSWORD, to be changed at first login (V11)
+        db.create_user("admin", cfg.admin_password, is_admin=True,
+                       must_change_password=True)
+        db.audit("system", "bootstrap", "created the initial admin")
+
+    app.jinja_env.globals.update(t=i18n.t, csrf_token=_csrf_token,
+                                 current_lang=i18n.current_lang)
+    app.jinja_env.filters["ctime"] = _ctime
+    app.register_blueprint(bp)
+    app.after_request(_security_headers)
+    for code in (400, 403, 404, 413, 429):
+        app.register_error_handler(code, _error_page)
+    return app
 
 
-try:
-    publisher.connect()
-except ConnectionError as e:
-    app.logger.warning("MQTT not connected at startup: %s", e)
+def _ctx() -> SimpleNamespace:
+    return current_app.extensions["lichtfabriek"]
+
 
 # ---- helpers ----
 
-def _bootstrap_admin() -> None:
-    """First admin account from ADMIN_PASSWORD, forced change on login (V11)."""
-    if db.get_user("admin") is None:
-        db.create_user("admin", cfg.admin_password, is_admin=True,
-                       must_change_password=True)
-        db.audit("system", "bootstrap", "created initial admin")
+def _ctime(ts: float) -> str:
+    return datetime.fromtimestamp(ts, _ctx().cfg.tzinfo).strftime("%Y-%m-%d %H:%M")
+
+
+def _csrf_token() -> str:
+    if "csrf" not in session:
+        session["csrf"] = secrets.token_hex(16)
+    return session["csrf"]
 
 
 def _client_ip() -> str:
-    # V7: only trust X-Forwarded-For when explicitly configured behind a proxy.
-    # Use the LAST hop (the one our own proxy appended) — the first is
-    # client-controlled and spoofable (review 2026-11-26).
-    if cfg.trust_proxy:
-        xff = request.headers.get("X-Forwarded-For", "")
-        if xff:
-            return xff.split(",")[-1].strip()
+    # Trust X-Forwarded-For only when told we are behind a proxy (V7), and
+    # then only its last hop: that one was added by our own proxy, the rest
+    # is whatever the client sent.
+    if _ctx().cfg.trust_proxy:
+        forwarded = request.headers.get("X-Forwarded-For", "")
+        if forwarded:
+            return forwarded.split(",")[-1].strip()
     return request.remote_addr or ""
 
 
-def _rate_limited(ip: str) -> bool:
-    """Shared mutation bucket: publish/activate/revoke/login (V7)."""
-    return db.rate_limit_hits(ip, time.time() - 60) >= cfg.rate_limit_per_minute
+def _flash(key: str, category: str = "ok", **params) -> None:
+    """Flash a message in the user's language."""
+    flash(i18n.t(key, **params), category)
 
 
-def _must_change_password() -> bool:
-    u = db.get_user(session.get("user", ""))
-    return bool(u and u["must_change_password"])
+def _reason(error: Exception) -> str:
+    """Why a publish failed, in the user's language."""
+    if isinstance(error, NotConnected):
+        return i18n.t("no connection to the MQTT broker")
+    if isinstance(error, Unconfirmed):
+        return i18n.t("the broker did not confirm in time")
+    return str(error)
 
 
-def login_required(f):
-    @functools.wraps(f)
-    def wrap(*args, **kwargs):
-        if "user" not in session:
-            return redirect(url_for("login", next=request.path))
-        # forced first-login change is a GUARD, not just a redirect
-        # (review 2026-11-26): /admin or publishing must not be reachable
-        # before the password is changed
-        if _must_change_password() and request.endpoint not in (
-                "change_password", "logout"):
-            return redirect(url_for("change_password"))
-        return f(*args, **kwargs)
-    return wrap
+def _safe_next(target: str | None) -> str:
+    """A redirect target inside this site, or the patterns page."""
+    if target and target.startswith("/") and not target.startswith(("//", "/\\")):
+        parts = urlsplit(target)
+        if not parts.scheme and not parts.netloc and "\\" not in target:
+            return target
+    return url_for("ui.patterns")
 
 
-def admin_required(f):
-    @functools.wraps(f)
-    def wrap(*args, **kwargs):
-        if "user" not in session:
-            return redirect(url_for("login", next=request.path))
-        u = db.get_user(session["user"])
-        if not u or not u["is_admin"] or u["banned"]:
-            abort(403)
-        if u["must_change_password"] and request.endpoint != "change_password":
-            return redirect(url_for("change_password"))
-        return f(*args, **kwargs)
-    return wrap
+def _security_headers(response):
+    response.headers.setdefault(
+        "Content-Security-Policy",
+        "default-src 'self'; img-src 'self' data:; object-src 'none'; "
+        "base-uri 'self'; form-action 'self'; frame-ancestors 'none'")
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("X-Frame-Options", "DENY")
+    response.headers.setdefault("Referrer-Policy", "same-origin")
+    if request.endpoint != "static":
+        response.headers.setdefault("Cache-Control", "no-store")
+    return response
 
 
-def _banned_or_deleted(f):
-    @functools.wraps(f)
-    def wrap(*args, **kwargs):
-        u = db.get_user(session.get("user", ""))
-        if u and u["banned"]:
-            session.clear()
-            flash("Account suspended.", "error")
-            return redirect(url_for("login"))
-        return f(*args, **kwargs)
-    return wrap
+def _error_page(error):
+    code = getattr(error, "code", 500)
+    return render_template("error.html", code=code), code
+
+
+# ---- the guard: CSRF, session, access (one place) ----
+
+@bp.before_app_request
+def _guard():
+    ctx = _ctx()
+    endpoint = request.endpoint
+    g.user = None
+    if endpoint == "static":
+        return None
+    if request.method == "POST":
+        # CSRF: every POST carries the token bound to this session (V7)
+        sent = request.form.get("_csrf", "")
+        expected = session.get("csrf", "")
+        if not expected or not secrets.compare_digest(sent, expected):
+            log.warning("CSRF reject %s from %s", request.path, _client_ip())
+            abort(400)
+        if endpoint in _RATE_LIMITED and not ctx.limiter.allow(_client_ip()):
+            # one bucket per client for login and everything that publishes (V7)
+            if endpoint == "ui.login":
+                _flash("Rate limit reached — try again in a minute.", "error")
+                return render_template("login.html"), 429
+            _flash("Rate limit reached — try again in a minute.", "error")
+            return redirect(url_for("ui.patterns"))
+
+    username = session.get("user")
+    user = ctx.db.get_user(username) if username else None
+    if username and (user is None or user["banned"]
+                     or user["session_version"] != session.get("sv")):
+        # deleted, banned, or the password changed elsewhere: this session is over
+        suspended = user is not None and user["banned"]
+        session.clear()
+        user = None
+        if suspended:
+            _flash("Account suspended.", "error")
+    g.user = user
+
+    if endpoint in _PUBLIC or endpoint is None:
+        return None
+    if user is None:
+        target = request.full_path.rstrip("?") if request.method == "GET" else None
+        return redirect(url_for("ui.login", next=target))
+    if user["must_change_password"] and endpoint not in _ALWAYS_ALLOWED:
+        return redirect(url_for("ui.change_password"))
+    if endpoint.startswith("ui.admin") and not user["is_admin"]:
+        abort(403)
+    return None
 
 
 # ---- auth ----
 
-@app.route("/login", methods=["GET", "POST"])
+@bp.route("/healthz")
+def healthz():
+    return "ok\n", 200, {"Content-Type": "text/plain; charset=utf-8"}
+
+
+@bp.route("/login", methods=["GET", "POST"])
 def login():
+    ctx = _ctx()
     if request.method == "POST":
-        ip = _client_ip()
-        if _rate_limited(ip):
-            # V7: login attempts share the mutation bucket (review 2026-11-26)
-            flash("Rate limit reached — try again in a minute.", "error")
-            return render_template("login.html")
-        username = request.form.get("username", "")
-        password = request.form.get("password", "")
-        u = db.get_user(username)
-        if u and not u["banned"] and db.verify_password(username, password):
-            session["user"] = username
-            session["is_admin"] = bool(u["is_admin"])
-            db.audit(username, "login", "ok", _client_ip())
-            nxt = request.args.get("next") or ""
-            # open-redirect guard (privacy review 2026-11-26): local paths only
-            if not nxt.startswith("/") or nxt.startswith("//"):
-                nxt = url_for("patterns")
-            if u["must_change_password"]:
-                return redirect(url_for("change_password"))
-            return redirect(nxt)
-        db.audit(username or "?", "login", "failed", _client_ip())
-        flash("Invalid credentials.", "error")
+        username = request.form.get("username", "")[:64]
+        password = request.form.get("password", "")[:passwords.MAX_PASSWORD_LENGTH]
+        user = ctx.db.get_user(username)
+        if ctx.db.verify_password(username, password) and not user["banned"]:
+            session.clear()  # a fresh session for the logged-in user
+            session.permanent = True
+            session["user"] = user["username"]
+            session["sv"] = user["session_version"]
+            ctx.db.audit(user["username"], "login", "ok", _client_ip())
+            if user["must_change_password"]:
+                return redirect(url_for("ui.change_password"))
+            return redirect(_safe_next(request.args.get("next")))
+        ctx.db.audit(username or "?", "login_failed", "", _client_ip())
+        _flash("Invalid credentials.", "error")
+        return render_template("login.html"), 401
+    if g.user is not None:
+        return redirect(url_for("ui.patterns"))
     return render_template("login.html")
 
 
-@app.route("/logout")
+@bp.route("/logout", methods=["POST"])
 def logout():
-    db.audit(session.get("user", "?"), "logout", "", _client_ip())
+    _ctx().db.audit(g.user["username"], "logout", "", _client_ip())
     session.clear()
-    return redirect(url_for("login"))
+    return redirect(url_for("ui.login"))
 
 
-@app.route("/lang", methods=["POST"])
+@bp.route("/lang", methods=["POST"])
 def set_lang():
-    """Switch UI language (alpha4). Choice lives in a cookie so it survives
-    logout/login; same-host referrer only (open-redirect guard)."""
-    from urllib.parse import urlparse
-
+    """Switch the UI language. The choice is a cookie, so it survives
+    logging out; the way back is the same-site referrer only."""
     lang = request.form.get("lang", "")
-    nxt = request.referrer or url_for("patterns")
-    p = urlparse(nxt)
-    if p.netloc and p.netloc != request.host:
-        nxt = url_for("patterns")
-    resp = redirect(nxt)
+    back = urlsplit(request.referrer or "")
+    target = url_for("ui.patterns")
+    if back.netloc == request.host and back.path.startswith("/"):
+        target = _safe_next(back.path + ("?" + back.query if back.query else ""))
+    response = redirect(target)
     if lang in i18n.LANGS:
-        resp.set_cookie(i18n.COOKIE, lang, max_age=365 * 24 * 3600,
-                        samesite="Lax")
-    return resp
+        response.set_cookie(i18n.COOKIE, lang, max_age=365 * 24 * 3600,
+                            samesite="Lax", secure=_ctx().cfg.cookie_secure,
+                            httponly=True)
+    return response
 
 
-@app.route("/change-password", methods=["GET", "POST"])
-@login_required
+@bp.route("/change-password", methods=["GET", "POST"])
 def change_password():
+    ctx = _ctx()
+    username = g.user["username"]
     if request.method == "POST":
-        p1 = request.form.get("password", "")
-        p2 = request.form.get("password2", "")
-        if len(p1) < 8:
-            flash("Password must be at least 8 characters.", "error")
-        elif p1 != p2:
-            flash("Passwords do not match.", "error")
+        current = request.form.get("current", "")[:passwords.MAX_PASSWORD_LENGTH]
+        new = request.form.get("password", "")
+        if not ctx.db.verify_password(username, current):
+            _flash("The current password is not correct.", "error")
+        elif not _password_ok(new):
+            _flash("Password must be 8 to 256 characters.", "error")
+        elif new != request.form.get("password2", ""):
+            _flash("Passwords do not match.", "error")
+        elif new == current:
+            _flash("The new password must differ from the current one.", "error")
         else:
-            db.set_password(session["user"], p1)
-            db.audit(session["user"], "change_password", "ok", _client_ip())
-            flash("Password updated.", "ok")
-            return redirect(url_for("patterns"))
+            ctx.db.set_password(username, new)
+            ctx.db.audit(username, "change_password", "ok", _client_ip())
+            # every other session of this user just ended; keep this one
+            session["sv"] = ctx.db.get_user(username)["session_version"]
+            _flash("Password updated.")
+            return redirect(url_for("ui.patterns"))
+        return render_template("change_password.html"), 400
     return render_template("change_password.html")
+
+
+def _password_ok(password: str) -> bool:
+    return passwords.MIN_PASSWORD_LENGTH <= len(password) <= passwords.MAX_PASSWORD_LENGTH
+
+
+# ---- Pi status ----
+
+def pi_summary(ctx, now: float | None = None) -> dict:
+    """What the Pi last reported, boiled down for the UI."""
+    now = time.time() if now is None else now
+    summary = {"broker": bool(ctx.publisher.connected), "state": "unknown"}
+    report = ctx.publisher.pi_status()
+    if not report or not isinstance(report.get("status"), dict):
+        return summary
+    status = report["status"]
+    every = status.get("every") if isinstance(status.get("every"), (int, float)) else 30
+    if status.get("clock") is True and isinstance(status.get("ts"), (int, float)):
+        age = now - status["ts"]          # the Pi's own, synchronised clock
+    elif not report["retained"]:
+        age = now - report["received"]    # arrived live: our clock will do
+    else:
+        age = None                        # retained and undated: age unknown
+    if age is None:
+        summary["state"] = "stale"
+    else:
+        late = age >= max(every, 5) * PI_OFFLINE_AFTER
+        stopped = status.get("stopping") is True  # its last word before a clean stop
+        summary["state"] = "offline" if late or stopped else "online"
+        summary["age"] = max(0, int(age))
+    pattern = status.get("pattern")
+    active = ctx.db.get_active()
+    if isinstance(pattern, dict) and isinstance(pattern.get("id"), str):
+        known = ctx.db.get_pattern(pattern["id"])
+        summary["pattern"] = known["title"] if known else pattern["id"]
+        summary["in_sync"] = bool(active and active["pattern_id"] == pattern["id"])
+    else:
+        summary["pattern"] = None         # the default show
+        summary["in_sync"] = active is None
+    sign = status.get("sign") if isinstance(status.get("sign"), dict) else {}
+    output = status.get("output") if isinstance(status.get("output"), dict) else {}
+    reject = status.get("reject") if isinstance(status.get("reject"), dict) else None
+    summary.update(
+        version=str(status.get("v", ""))[:40],
+        clock=status.get("clock") is True,
+        sign_on=sign.get("on") is True,
+        sign_override=sign.get("override") if isinstance(sign.get("override"), dict) else None,
+        sign_schedule=sign.get("schedule") if isinstance(sign.get("schedule"), dict) else None,
+        output_ok=output.get("ok") is True,
+        output_driver=str(output.get("driver", ""))[:20],
+        holds=output.get("holds") if isinstance(output.get("holds"), int) else 0,
+        stored=status.get("db") is not False,
+        reject=None if reject is None else {
+            "topic": str(reject.get("topic", ""))[:40],
+            "reason": str(reject.get("reason", ""))[:200],
+            "ts": reject.get("ts") if isinstance(reject.get("ts"), (int, float)) else None,
+        },
+    )
+    return summary
+
+
+def _age(seconds: int) -> str:
+    if seconds < 90:
+        return i18n.t("{n} s", n=seconds)
+    if seconds < 90 * 60:
+        return i18n.t("{n} min", n=seconds // 60)
+    if seconds < 48 * 3600:
+        return i18n.t("{n} h", n=seconds // 3600)
+    return i18n.t("{n} d", n=seconds // 86400)
+
+
+def pi_view(summary: dict) -> dict:
+    """The summary as text in the user's language: a level (ok, warn,
+    error), a headline and notes about anything that needs attention."""
+    t = i18n.t
+    if not summary["broker"]:
+        return {"level": "error", "headline": t("No connection to the MQTT broker."),
+                "notes": [t("Nothing can be published until the connection is back.")]}
+    state = summary["state"]
+    if state == "unknown":
+        return {"level": "warn", "headline": t("No status from the Pi yet."), "notes": []}
+    showing = summary["pattern"] or t("the default show")
+    parts = [t("showing: {pattern}", pattern=showing),
+             t("sign on") if summary["sign_on"] else t("sign off")]
+    if summary["version"]:
+        parts.insert(0, summary["version"])
+    if state == "online":
+        level, lead = "ok", t("Pi online")
+    elif state == "offline":
+        level, lead = "error", t("Pi offline, last heard {age} ago",
+                                 age=_age(summary["age"]))
+    else:
+        level, lead = "warn", t("Pi status of unknown age")
+    notes = []
+    if not summary["in_sync"]:
+        notes.append(t("The Pi is not showing what the console published last."))
+    if not summary["output_ok"]:
+        notes.append(t("The LED driver ({driver}) is not responding.",
+                       driver=summary["output_driver"]))
+    if summary["reject"]:
+        notes.append(t("The Pi refused a message on {topic}: {reason}",
+                       topic=summary["reject"]["topic"],
+                       reason=summary["reject"]["reason"]))
+    if not summary["stored"]:
+        notes.append(t("The Pi cannot save its state (check the SD card)."))
+    if not summary["clock"]:
+        notes.append(t("The Pi's clock is not set, so the sign schedule is not applied."))
+    if summary["holds"]:
+        notes.append(t("The flash guard stepped in {n} times since the Pi started.",
+                       n=summary["holds"]))
+    if notes and level == "ok":
+        level = "warn"
+    override = summary["sign_override"]
+    if override and isinstance(override.get("left"), (int, float)):
+        notes.append(t("Sign forced on for another {n} min." if override.get("on")
+                       else "Sign forced off for another {n} min.",
+                       n=max(1, int(override["left"] // 60))))
+    return {"level": level, "headline": " · ".join([lead] + parts), "notes": notes}
+
+
+@bp.route("/status.json")
+def status_json():
+    return jsonify(pi_view(pi_summary(_ctx())))
 
 
 # ---- patterns ----
 
-@app.route("/")
-@login_required
+@bp.route("/")
 def index():
-    return redirect(url_for("patterns"))
+    return redirect(url_for("ui.patterns"))
 
 
-@app.route("/patterns")
-@login_required
-@_banned_or_deleted
+@bp.route("/patterns")
 def patterns():
-    return render_template("patterns.html", patterns=db.list_patterns())
+    ctx = _ctx()
+    mine = request.args.get("mine") == "1"
+    return render_template(
+        "patterns.html", mine=mine, pi_view=pi_view(pi_summary(ctx)),
+        patterns=ctx.db.list_patterns(g.user["username"] if mine else None))
 
 
-@app.route("/patterns/new", methods=["GET", "POST"])
-@login_required
-@_banned_or_deleted
+def _editor(title: str = "", description: str = "", steps=None, status: int = 200):
+    data = {
+        "table": animation.export_table(),
+        "strings": i18n.js_strings(),
+        "steps": steps,
+        "limits": {"min_step": schema.MIN_STEP_DURATION, "max_steps": schema.MAX_STEPS},
+    }
+    docs = [(name, i18n.PRIMITIVE_DOCS[name], spec.get("colors"),
+             spec["kind"] not in animation.STILL_KINDS, bool(spec.get("seeded")))
+            for name, spec in animation.PRIMITIVES.items()]
+    return render_template("new_pattern.html", title=title, description=description,
+                           editor_data=data, docs=docs, max_title=MAX_TITLE,
+                           max_description=MAX_DESCRIPTION), status
+
+
+@bp.route("/patterns/new", methods=["GET", "POST"])
 def new_pattern():
-    if request.method == "POST":
-        return _publish(request)
-    return render_template("new_pattern.html", primitives=sorted(schema.PRIMITIVES),
-                           tjs=i18n.js_strings())
+    ctx = _ctx()
+    if request.method == "GET":
+        source = ctx.db.get_pattern(request.args.get("from", ""))
+        if source:  # "use as template": start from an existing pattern
+            return _editor(source["title"], source["description"], source["steps"])
+        return _editor()
 
-
-def _publish(request) -> redirect:
-    import json
+    title = " ".join(request.form.get("title", "").split())
+    description = request.form.get("description", "").strip()
+    try:
+        raw_steps = json.loads(request.form.get("steps", ""))
+    except ValueError:
+        _flash("Invalid pattern: {e}", "error", e="steps is not valid JSON")
+        return _editor(title, description, status=400)
+    # on any problem the editor comes back with the work still in it
+    if not 1 <= len(title) <= MAX_TITLE:
+        _flash("Give the pattern a title (at most {n} characters).", "error", n=MAX_TITLE)
+        return _editor(title[:MAX_TITLE], description, raw_steps, 400)
+    if len(description) > MAX_DESCRIPTION:
+        _flash("The description is too long (at most {n} characters).", "error",
+               n=MAX_DESCRIPTION)
+        return _editor(title, description, raw_steps, 400)
+    try:
+        steps = schema.canonical_steps(raw_steps)
+    except ValueError as e:
+        _flash("Invalid pattern: {e}", "error", e=e)
+        return _editor(title, description, raw_steps, 400)
+    message = {"pattern_id": secrets.token_hex(8),
+               "pattern_hash": schema.pattern_hash(steps), "steps": steps}
+    try:
+        ctx.publisher.check_size(ctx.publisher.topics.pattern_set, message)
+    except TooLarge:
+        _flash("This pattern is too large for the Pi: use fewer steps or colors.", "error")
+        return _editor(title, description, raw_steps, 400)
 
     ip = _client_ip()
-    # rate limit publish endpoint (V7)
-    if _rate_limited(ip):
-        flash("Rate limit reached — try again in a minute.", "error")
-        return redirect(url_for("patterns"))
-    title = request.form.get("title", "").strip()
-    description = request.form.get("description", "").strip()
-    pattern_id = secrets.token_hex(8)
-    # alpha2: steps JSON comes from the sequence editor; legacy single-field
-    # form still supported (converted server-side)
-    raw_steps = request.form.get("steps", "").strip()
-    if raw_steps:
-        try:
-            steps = json.loads(raw_steps)
-        except ValueError:
-            flash("Invalid steps JSON.", "error")
-            return redirect(url_for("new_pattern"))
-        msg = {"pattern_id": pattern_id,
-               "pattern_hash": secrets.token_hex(8),
-               "steps": steps}
-    else:
-        primitive = request.form.get("primitive", "").strip()
-        speed = _float(request.form.get("speed", "1"))
-        brightness = _float(request.form.get("brightness", "1"))
-        colors = _colors(request.form.get("colors", ""))
-        params = {"speed": speed, "brightness": brightness}
-        if colors:
-            params["colors"] = colors
-        msg = {"pattern_id": pattern_id,
-               "pattern_hash": secrets.token_hex(8),
-               "primitive": primitive, "params": params}
+    username = g.user["username"]
+    # V19: creator and IP stay in this database, never in the payload
+    ctx.db.add_pattern(message["pattern_id"], message["pattern_hash"], title,
+                       description, username, ip, steps)
     try:
-        schema.validate_pattern(msg)
-    except ValueError as e:
-        flash(f"Invalid pattern: {e}", "error")
-        return redirect(url_for("new_pattern"))
-    normalized = schema.normalize_pattern(msg)
-    # V19: IP + creator stay in console DB, never in the payload
-    db.add_pattern(pattern_id, normalized["pattern_hash"], title or pattern_id,
-                   description, session["user"], ip, normalized["steps"])
-    try:
-        counter = publisher.publish_pattern(msg)
-    except ValueError as e:
-        # oversize message (V14 check moved to the publisher)
-        flash(str(e), "error")
-        return redirect(url_for("patterns"))
-    except (ConnectionError, Exception) as e:  # noqa: BLE001
-        db.audit(session["user"], "publish", f"failed: {e}", ip)
-        flash(f"MQTT publish failed: {e}", "error")
-        return redirect(url_for("patterns"))
-    db.set_active(pattern_id)
-    nsteps = len(normalized["steps"])
-    db.audit(session["user"], "publish", f"{pattern_id} -> {nsteps} step(s)", ip)
-    flash(f"Pattern {title or pattern_id} published (counter {counter}).", "ok")
-    return redirect(url_for("patterns"))
+        ctx.publisher.publish_pattern(message)
+    except PublishError as e:
+        ctx.db.audit(username, "publish_failed", f"{message['pattern_id']}: {e}", ip)
+        _flash("Pattern {title} is saved but could not be published ({e}). "
+               "Use Activate to try again.", "error", title=title, e=_reason(e))
+        return redirect(url_for("ui.patterns"))
+    ctx.db.set_active(message["pattern_id"])
+    ctx.db.audit(username, "publish",
+                 f"{message['pattern_id']} ({len(steps)} steps)", ip)
+    _flash("Pattern {title} published.", title=title)
+    return redirect(url_for("ui.patterns"))
 
 
-@app.route("/patterns/<pattern_id>/activate", methods=["POST"])
-@login_required
-@_banned_or_deleted
+@bp.route("/patterns/<pattern_id>/activate", methods=["POST"])
 def activate(pattern_id: str):
-    p = db.get_pattern(pattern_id)
-    if not p:
+    ctx = _ctx()
+    pattern = ctx.db.get_pattern(pattern_id)
+    if not pattern:
         abort(404)
     ip = _client_ip()
-    # activate publishes too -> same mutation bucket (V7, review 2026-11-26)
-    if _rate_limited(ip):
-        flash("Rate limit reached — try again in a minute.", "error")
-        return redirect(url_for("patterns"))
-    msg = {
-        "pattern_id": p["pattern_id"],
-        "pattern_hash": p["pattern_hash"] or secrets.token_hex(8),
-        "steps": p["steps"],
-    }
+    username = g.user["username"]
     try:
-        publisher.publish_pattern(msg)
-    except Exception as e:  # noqa: BLE001
-        db.audit(session["user"], "activate_failed", f"{pattern_id}: {e}", ip)
-        flash(f"MQTT publish failed: {e}", "error")
-        return redirect(url_for("patterns"))
-    db.set_active(pattern_id)
-    db.audit(session["user"], "activate", pattern_id, ip)
-    flash(f"Pattern {p['title']} activated.", "ok")
-    return redirect(url_for("patterns"))
+        # stored patterns are checked again: the rules may have tightened
+        steps = schema.canonical_steps(pattern["steps"])
+        message = {"pattern_id": pattern["pattern_id"],
+                   "pattern_hash": schema.pattern_hash(steps), "steps": steps}
+        ctx.publisher.publish_pattern(message)
+    except (ValueError, TooLarge) as e:
+        reason = "too large" if isinstance(e, TooLarge) else str(e)
+        _flash("Pattern {title} is no longer valid and cannot be activated ({e}).",
+               "error", title=pattern["title"], e=reason)
+        return redirect(url_for("ui.patterns"))
+    except PublishError as e:
+        ctx.db.audit(username, "activate_failed", f"{pattern_id}: {e}", ip)
+        _flash("Publishing failed ({e}). Nothing changed.", "error", e=_reason(e))
+        return redirect(url_for("ui.patterns"))
+    ctx.db.set_active(pattern_id)
+    ctx.db.audit(username, "activate", pattern_id, ip)
+    _flash("Pattern {title} activated.", title=pattern["title"])
+    return redirect(url_for("ui.patterns"))
 
 
-@app.route("/patterns/revoke", methods=["POST"])
-@login_required
-@_banned_or_deleted
+@bp.route("/patterns/<pattern_id>/delete", methods=["POST"])
+def delete_pattern(pattern_id: str):
+    ctx = _ctx()
+    pattern = ctx.db.get_pattern(pattern_id)
+    if not pattern:
+        abort(404)
+    if pattern["creator"] != g.user["username"] and not g.user["is_admin"]:
+        abort(403)
+    if pattern["active"]:
+        _flash("The active pattern cannot be deleted: revoke it first.", "error")
+    else:
+        ctx.db.delete_pattern(pattern_id)
+        ctx.db.audit(g.user["username"], "delete",
+                     f"{pattern_id} {pattern['title']}", _client_ip())
+        _flash("Pattern {title} deleted.", title=pattern["title"])
+    return redirect(url_for("ui.patterns"))
+
+
+@bp.route("/patterns/revoke", methods=["POST"])
 def revoke():
-    # V15: revoke = publish default/previous pattern (off), retained
+    """Back to the Pi's built-in default show, retained (V15)."""
+    ctx = _ctx()
     ip = _client_ip()
-    # revoke publishes too -> same mutation bucket (V7, review 2026-11-26)
-    if _rate_limited(ip):
-        flash("Rate limit reached — try again in a minute.", "error")
-        return redirect(url_for("patterns"))
-    msg = {"pattern_id": "default", "pattern_hash": "default",
-           "primitive": "off", "params": {}}
     try:
-        publisher.publish_pattern(msg, retain=True)
-    except Exception as e:  # noqa: BLE001
-        db.audit(session["user"], "revoke_failed", str(e), ip)
-        flash(f"MQTT publish failed: {e}", "error")
-        return redirect(url_for("patterns"))
-    db.clear_active()
-    db.audit(session["user"], "revoke", "all patterns off", ip)
-    # honest wording (review 2026-11-26): this turns the cubes DARK — the
-    # default show only runs at boot; it does not restart here
-    flash("All patterns off (cubes dark until a new pattern is published).",
-          "ok")
-    return redirect(url_for("patterns"))
+        ctx.publisher.publish_default()
+    except PublishError as e:
+        ctx.db.audit(g.user["username"], "revoke_failed", str(e), ip)
+        _flash("Publishing failed ({e}). Nothing changed.", "error", e=_reason(e))
+        return redirect(url_for("ui.patterns"))
+    ctx.db.clear_active()
+    ctx.db.audit(g.user["username"], "revoke", "default show", ip)
+    _flash("Revoked: the cubes are back on the default show.")
+    return redirect(url_for("ui.patterns"))
 
 
 # ---- admin ----
 
-@app.route("/admin")
-@admin_required
+@bp.route("/admin")
 def admin():
-    return render_template("admin.html", users=db.list_users(),
-                           audit=db.list_audit(), active=db.get_active())
+    ctx = _ctx()
+    pi = pi_summary(ctx)
+    schedule = pi.get("sign_schedule") or {"enabled": False, "start": "18:00",
+                                           "stop": "23:00"}
+    return render_template("admin.html", users=ctx.db.list_users(),
+                           pi_view=pi_view(pi), schedule=schedule,
+                           audit=ctx.db.list_audit(), version=ctx.version)
 
 
-@app.route("/admin/users", methods=["POST"])
-@admin_required
+@bp.route("/admin/users", methods=["POST"])
 def admin_users():
+    ctx = _ctx()
     action = request.form.get("action")
     username = request.form.get("username", "").strip()
+    password = request.form.get("password", "")
+    me = g.user["username"]
     ip = _client_ip()
+    target = ctx.db.get_user(username)
     if action == "create":
-        password = request.form.get("password", "")
-        if not username or len(password) < 8:
-            flash("Username + password (>= 8 chars) required.", "error")
-        elif db.get_user(username):
-            flash("User already exists.", "error")
+        if not _USERNAME_RE.match(username):
+            _flash("A username is 1 to 32 letters, digits, dots, dashes or "
+                   "underscores.", "error")
+        elif not _password_ok(password):
+            _flash("Password must be 8 to 256 characters.", "error")
+        elif target is not None:
+            _flash("User already exists.", "error")
         else:
-            is_admin = "is_admin" in request.form
-            db.create_user(username, password, is_admin=is_admin)
-            db.audit(session["user"], "user_create", username, ip)
-            flash(f"User {username} created.", "ok")
+            # the admin picked this password: the user replaces it at first login
+            ctx.db.create_user(username, password, is_admin="is_admin" in request.form,
+                               must_change_password=True)
+            ctx.db.audit(me, "user_create", username, ip)
+            _flash("User {username} created. They choose their own password "
+                   "at first login.", username=username)
+    elif target is None:
+        abort(404)
+    elif action == "reset":
+        if not _password_ok(password):
+            _flash("Password must be 8 to 256 characters.", "error")
+        else:
+            ctx.db.set_password(username, password, must_change=True)
+            ctx.db.audit(me, "user_reset_password", username, ip)
+            _flash("Password of {username} reset. They choose a new one at "
+                   "next login.", username=username)
     elif action == "ban":
-        db.set_banned(username, True)
-        db.audit(session["user"], "user_ban", username, ip)
-        flash(f"User {username} banned.", "ok")
+        if username == me:
+            # so there is always an admin left: whoever bans is one
+            _flash("You cannot ban yourself.", "error")
+        else:
+            ctx.db.set_banned(username, True)
+            ctx.db.audit(me, "user_ban", username, ip)
+            _flash("User {username} banned.", username=username)
     elif action == "unban":
-        db.set_banned(username, False)
-        db.audit(session["user"], "user_unban", username, ip)
-        flash(f"User {username} unbanned.", "ok")
-    return redirect(url_for("admin"))
+        ctx.db.set_banned(username, False)
+        ctx.db.audit(me, "user_unban", username, ip)
+        _flash("User {username} unbanned.", username=username)
+    else:
+        abort(400)
+    return redirect(url_for("ui.admin"))
 
 
-@app.route("/admin/sign", methods=["POST"])
-@admin_required
+@bp.route("/admin/sign", methods=["POST"])
 def admin_sign():
-    # V18: sign/schedule messages are console-admin only
-    ip = _client_ip()
+    """Sign override and schedule: admins only (V18)."""
+    ctx = _ctx()
     action = request.form.get("action")
+    me = g.user["username"]
+    ip = _client_ip()
     try:
-        if action == "sign_on":
-            publisher.publish_sign_set(True)
-            db.audit(session["user"], "sign_set", "on", ip)
-            flash("Sign manually on (override, expires in 1 h).", "ok")
-        elif action == "sign_off":
-            publisher.publish_sign_set(False)
-            db.audit(session["user"], "sign_set", "off", ip)
-            flash("Sign manually off (override, expires in 1 h).", "ok")
+        if action in ("sign_on", "sign_off"):
+            on = action == "sign_on"
+            ctx.publisher.publish_sign_set(on)
+            ctx.db.audit(me, "sign_set", "on" if on else "off", ip)
+            _flash("Sign forced on for one hour." if on
+                   else "Sign forced off for one hour.")
         elif action == "schedule":
-            start = request.form.get("start", "18:00")
-            stop = request.form.get("stop", "23:00")
-            enabled = "enabled" in request.form
-            schedule = {"enabled": enabled, "start": start, "stop": stop}
             try:
-                schema.validate_sign_schedule({"schedule": schedule})
+                schedule = schema.canonical_schedule({
+                    "enabled": "enabled" in request.form,
+                    "start": request.form.get("start", ""),
+                    "stop": request.form.get("stop", "")})
             except ValueError as e:
-                flash(f"Invalid schedule: {e}", "error")
-                return redirect(url_for("admin"))
-            publisher.publish_sign_schedule(schedule)
-            db.audit(session["user"], "sign_schedule", str(schedule), ip)
-            flash("Schedule published.", "ok")
-    except Exception as e:  # noqa: BLE001
-        db.audit(session["user"], "sign_publish_failed", str(e), ip)
-        flash(f"MQTT publish failed: {e}", "error")
-    return redirect(url_for("admin"))
-
-
-def _float(v: str, default: float = 1.0) -> float:
-    try:
-        return float(v)
-    except ValueError:
-        return default
-
-
-def _colors(raw: str) -> list | None:
-    """Parse 'r,g,b;r,g,b;...' into [[r,g,b],...]."""
-    if not raw.strip():
-        return None
-    out = []
-    for part in raw.split(";"):
-        vals = [int(x) for x in part.split(",") if x.strip()]
-        if len(vals) != 3:
-            return None
-        out.append(vals)
-    return out
-
-
-if __name__ == "__main__":
-    _bootstrap_admin()
-    app.run(host="0.0.0.0", port=5001)
+                _flash("Invalid schedule: {e}", "error", e=e)
+                return redirect(url_for("ui.admin"))
+            ctx.publisher.publish_sign_schedule(schedule)
+            ctx.db.audit(me, "sign_schedule", json.dumps(schedule), ip)
+            _flash("Schedule published.")
+        else:
+            abort(400)
+    except PublishError as e:
+        ctx.db.audit(me, "sign_publish_failed", str(e), ip)
+        _flash("Publishing failed ({e}). Nothing changed.", "error", e=_reason(e))
+    return redirect(url_for("ui.admin"))
