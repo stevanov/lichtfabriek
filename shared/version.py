@@ -22,6 +22,8 @@ from pathlib import Path
 VERSION_RE = re.compile(r"^v\d{2}\.\d{2}_\d+\.\d+(-(alpha|beta|rc)\d+)?$")
 # clean release form (no suffix)
 CLEAN_RE = re.compile(r"^(v\d{2}\.\d{2}_\d+\.\d+)(-(alpha|beta|rc)\d+)?$")
+# what release_version() answers when it cannot tell
+UNKNOWN_VERSION = "v00.00_0.0"
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -59,7 +61,14 @@ def release_version() -> str:
     m = CLEAN_RE.match(d)
     if m:
         return m.group(1) + (m.group(2) or "")
-    return "v00.00_0.0"
+    return UNKNOWN_VERSION
+
+
+def is_release(version) -> bool:
+    """True for the version of an actual release: something two sides can
+    compare. Not for the unknown version or a development build's name."""
+    return (isinstance(version, str) and bool(VERSION_RE.match(version))
+            and version != UNKNOWN_VERSION)
 
 
 def is_pre_release(version: str) -> bool:

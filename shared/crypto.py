@@ -17,6 +17,10 @@ takes its counter from its clock in microseconds (`next_counter`), so a
 sender that lost its state still counts above everything it sent before. The
 receiver never compares against its own clock, which a Pi without an RTC
 cannot trust.
+
+An envelope that is not accepted raises `Reject`. Its subclasses tell the two
+ways in which a console and a Pi can fail to match: `OtherFormat` (the sender
+runs another release) and `UnknownKey` / `NotAuthentic` (another key).
 """
 
 from __future__ import annotations
@@ -31,6 +35,10 @@ import time
 from dataclasses import dataclass
 
 ENVELOPE_VERSION = 2
+# The first byte of every envelope, in every release, is its format version,
+# and versions stay below 32. Text and JSON start at 32 or above, so junk on
+# a public broker is not taken for a message from another release.
+MAX_ENVELOPE_VERSION = 31
 MIN_KEY_LENGTH = 32
 MAX_COUNTER = 2**63 - 1
 # Counter ticks per second of the sender's clock. Microseconds, not
@@ -84,6 +92,32 @@ BACKEND = "pynacl" if "pynacl" in BACKENDS else next(iter(BACKENDS))
 
 class Reject(Exception):
     """Envelope rejected (malformed, unknown key, bad auth, replay)."""
+
+
+class OtherFormat(Reject):
+    """An envelope in another format version: its sender runs another
+    release. Read from one unauthenticated byte, so a hint, not a fact."""
+
+    def __init__(self, version: int):
+        super().__init__(f"envelope version {version}, this is version "
+                         f"{ENVELOPE_VERSION}: the sender runs another release")
+        self.version = version
+
+
+class UnknownKey(Reject):
+    """The envelope names a key id this receiver has no key for."""
+
+    def __init__(self, key_id: str):
+        super().__init__(f"unknown key_id {key_id!r}")
+        self.key_id = key_id
+
+
+class NotAuthentic(Reject):
+    """The seal does not verify: sealed with another key or for another
+    topic, or changed on the way."""
+
+    def __init__(self):
+        super().__init__("authentication failed")
 
 
 class Replay(Reject):
@@ -185,8 +219,11 @@ def open_envelope(topic: str, envelope: bytes, keys: dict[str, str],
     """
     if len(envelope) < _MIN_ENVELOPE:
         raise Reject("envelope too short")
-    if envelope[0] != ENVELOPE_VERSION:
-        raise Reject(f"unsupported envelope version {envelope[0]}")
+    version = envelope[0]
+    if version != ENVELOPE_VERSION:
+        if 0 < version <= MAX_ENVELOPE_VERSION:
+            raise OtherFormat(version)
+        raise Reject("not an envelope")
     key_id_len = envelope[1]
     header_len = 2 + key_id_len + 8
     if key_id_len == 0 or len(envelope) < header_len + _NONCE_BYTES + _TAG_BYTES:
@@ -197,7 +234,7 @@ def open_envelope(topic: str, envelope: bytes, keys: dict[str, str],
         raise Reject("key_id is not valid UTF-8") from None
     secret = keys.get(key_id)
     if secret is None:
-        raise Reject(f"unknown key_id {key_id!r}")
+        raise UnknownKey(key_id)
     header = bytes(envelope[:header_len])
     counter = int.from_bytes(header[-8:], "big")
     nonce = bytes(envelope[header_len:header_len + _NONCE_BYTES])
@@ -207,7 +244,7 @@ def open_envelope(topic: str, envelope: bytes, keys: dict[str, str],
         plaintext = decrypt(derive_key(secret, key_id), nonce, ciphertext,
                             _aad(topic, header))
     except Exception:
-        raise Reject("authentication failed") from None
+        raise NotAuthentic() from None
     if counter <= last_counter:
         raise Replay(counter, last_counter)
     try:

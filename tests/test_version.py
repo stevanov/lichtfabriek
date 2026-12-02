@@ -51,3 +51,9 @@ def test_release_version_from_file(tmp_path, monkeypatch):
     monkeypatch.setattr(v, "_REPO_ROOT", tmp_path)
     (tmp_path / "VERSION").write_text("v26.11_0.0-alpha1\n")
     assert v.release_version() == "v26.11_0.0-alpha1"
+
+
+def test_is_release_means_something_two_sides_can_compare():
+    assert version.is_release("v26.11_0.0") and version.is_release("v26.11_0.0-beta1")
+    for other in ("", "vtest", "v26.11_0.0-beta1-3-gabc1234", version.UNKNOWN_VERSION, None, 7):
+        assert not version.is_release(other), other

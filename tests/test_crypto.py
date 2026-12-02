@@ -88,6 +88,35 @@ def test_malformed_envelopes_are_rejected_cleanly(garbage):
         crypto.open_envelope(TOPIC, garbage, KEYS)
 
 
+def test_a_reject_says_in_which_way_the_two_sides_differ():
+    """What lets a receiver tell a sender on another release, or with
+    another key, from noise."""
+    env = seal()
+    for other in (1, 3, crypto.MAX_ENVELOPE_VERSION):       # 1 = the alpha releases
+        with pytest.raises(crypto.OtherFormat) as info:
+            crypto.open_envelope(TOPIC, bytes([other]) + env[1:], KEYS)
+        assert info.value.version == other
+        assert f"version {other}" in str(info.value) and "another release" in str(info.value)
+    with pytest.raises(crypto.UnknownKey) as info:
+        crypto.open_envelope(TOPIC, seal(key_id="k2"), KEYS)
+    assert info.value.key_id == "k2"
+    for keys, topic in (({"k1": crypto.new_key()}, TOPIC), (KEYS, "lichtfabriek/sign/set")):
+        with pytest.raises(crypto.NotAuthentic):
+            crypto.open_envelope(topic, env, keys)
+    for kind in (crypto.OtherFormat, crypto.UnknownKey, crypto.NotAuthentic, crypto.Replay):
+        assert issubclass(kind, crypto.Reject), "one 'except Reject' still catches all"
+
+
+def test_junk_is_not_taken_for_another_release():
+    """A format version is a small number; text and JSON start at 32."""
+    assert 0 < crypto.ENVELOPE_VERSION <= crypto.MAX_ENVELOPE_VERSION < 32
+    for junk in (b'{"v": 3, "pad": "' + b"x" * 60 + b'"}', b"hello " * 20, bytes(80),
+                 bytes([crypto.MAX_ENVELOPE_VERSION + 1]) + b"x" * 80, b"\xff" * 80):
+        with pytest.raises(crypto.Reject) as info:
+            crypto.open_envelope(TOPIC, junk, KEYS)
+        assert type(info.value) is crypto.Reject, junk[:12]
+
+
 def test_payload_must_be_a_json_object_without_nan():
     import os
 

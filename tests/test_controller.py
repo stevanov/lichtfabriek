@@ -175,6 +175,22 @@ def test_forged_and_malformed_messages_are_dropped(rig):
     assert rig.db.get_counters() == {topic: 10}
 
 
+def test_a_console_on_another_release_is_named_in_the_log(rig, caplog):
+    """The Pi cannot tell that console: its status is as unreadable there as
+    the console's messages are here. So the journal has to say it."""
+    rig.pattern(RED, counter=10)
+    topic = rig.topics.pattern_set
+    theirs = rig.seal(topic, {"default": True}, 11)
+    with caplog.at_level(logging.WARNING):
+        rig.ctl.handle(topic, bytes([3]) + theirs[1:])
+    reason = "envelope version 3, this is version 2: the sender runs another release"
+    assert [r.getMessage() for r in caplog.records] == [f"{topic}: {reason}"]
+    assert rig.audit()[-1] == ("reject", reason)
+    assert rig.cube0() == [1.0, 0.0, 0.0], "the show goes on"
+    assert rig.ctl.forged == 1 and rig.ctl.status()["reject"] is None
+    assert rig.db.get_counters() == {topic: 10}
+
+
 def test_a_flood_is_audited_and_logged_at_a_limited_rate(rig, caplog):
     with caplog.at_level(logging.WARNING):
         for _ in range(500):
