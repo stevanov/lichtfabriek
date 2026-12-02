@@ -244,3 +244,57 @@ def test_bad_status_messages_are_ignored_quietly(rig):
     for message in bad:
         client.on_message(client, None, message)
     assert rig.publisher.pi_status()["status"] == {"n": 5}
+
+
+def test_a_status_that_cannot_be_read_leaves_its_reason(rig):
+    """A Pi on another release, or with another key, is not the same as no
+    Pi: the console keeps why it could not read the last status."""
+    client = rig.clients[0]
+    topic = rig.cfg.topics.status
+    assert rig.publisher.pi_unreadable() is None
+
+    other_release = status_message(rig, {"n": 1}, 100)
+    other_release.payload = bytes([3]) + other_release.payload[1:]
+    client.on_message(client, None, other_release)
+    found = rig.publisher.pi_unreadable()
+    assert (found["kind"], found["theirs"], found["ours"]) == ("format", 3, 2)
+    assert abs(found["received"] - time.time()) < 5
+    assert rig.publisher.pi_status() is None
+
+    client.on_message(client, None, status_message(rig, {"n": 1}, 100, key=crypto.new_key()))
+    found = rig.publisher.pi_unreadable()
+    assert (found["kind"], found["theirs"], found["ours"]) == ("key", None, "k1")
+
+    other_id = crypto.seal(topic, {"n": 1}, rig.cfg.payload_key, "site-b", 100)
+    client.on_message(client, None, Message(topic, other_id))
+    found = rig.publisher.pi_unreadable()
+    assert (found["kind"], found["theirs"], found["ours"]) == ("key", "site-b", "k1")
+
+    # a key id nobody would configure is not passed on to the page
+    hostile = b"<script>alert(1)</script>"
+    client.on_message(client, None, Message(
+        topic, bytes([2, len(hostile)]) + hostile + bytes(8 + 12 + 16)))
+    found = rig.publisher.pi_unreadable()
+    assert (found["kind"], found["theirs"]) == ("key", None)
+
+    # plain junk says nothing about the Pi
+    for message in (Message(topic, b"junk"), Message(topic, b"hello world " * 10),
+                    Message(topic, b"x" * 9000), Message("lf/site/elsewhere", other_id)):
+        client.on_message(client, None, message)
+    assert rig.publisher.pi_unreadable() == found
+
+    client.on_message(client, None, status_message(rig, {"n": 2}, 101))
+    assert rig.publisher.pi_unreadable() is None, "readable again: nothing to explain"
+    assert rig.publisher.pi_status()["status"] == {"n": 2}
+
+
+def test_the_retained_status_coming_round_again_counts_as_readable(rig):
+    """After a reconnect the broker sends the retained status once more. It
+    is not news, but it does show that the topic holds something readable."""
+    client = rig.clients[0]
+    client.on_message(client, None, status_message(rig, {"n": 1}, 100, retain=True))
+    client.on_message(client, None, status_message(rig, {"n": 9}, 200, key=crypto.new_key()))
+    assert rig.publisher.pi_unreadable()["kind"] == "key"
+    client.on_message(client, None, status_message(rig, {"n": 1}, 100, retain=True))
+    assert rig.publisher.pi_unreadable() is None
+    assert rig.publisher.pi_status()["status"] == {"n": 1}

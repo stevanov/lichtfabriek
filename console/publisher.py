@@ -11,7 +11,8 @@ one (V15). A publish either reaches the broker now or fails now:
   is still in flight, and `Unconfirmed` is raised.
 
 It also listens on the Pi's status topic, so the console can show what the
-cubes are really doing.
+cubes are really doing, and when a status cannot be read, why: a Pi on
+another release, or one with another key.
 """
 
 from __future__ import annotations
@@ -53,6 +54,7 @@ class Publisher:
         self._lock = threading.Lock()          # one publish at a time, in order
         self._status: dict | None = None
         self._status_counter = -1
+        self._unreadable: dict | None = None
 
     # ---- connection ----
 
@@ -103,10 +105,37 @@ class Publisher:
             self._status_counter = auth.counter
             self._status = {"status": auth.message, "received": time.time(),
                             "retained": bool(message.retain)}
+            self._unreadable = None
+        except crypto.Replay as e:
+            # authentic, only not new (the retained status coming round
+            # again): what is on the topic can be read after all
+            self._unreadable = None
+            log.debug("status message ignored: %s", e)
         except crypto.Reject as e:
+            self._note_unreadable(e)
             log.debug("status message ignored: %s", e)
         except Exception:  # noqa: BLE001
             log.exception("error in the status handler")
+
+    def _note_unreadable(self, reason: crypto.Reject) -> None:
+        """Keep why a status message could not be read, when the reason is
+        one a Pi that does not match this console would give."""
+        if isinstance(reason, crypto.OtherFormat):
+            found = {"kind": "format", "theirs": reason.version,
+                     "ours": crypto.ENVELOPE_VERSION}
+        elif isinstance(reason, crypto.UnknownKey):
+            theirs = reason.key_id
+            try:
+                crypto.check_key_id(theirs)
+            except ValueError:
+                theirs = None  # not a key id anyone configured: do not show it
+            found = {"kind": "key", "theirs": theirs, "ours": self.cfg.key_id}
+        elif isinstance(reason, crypto.NotAuthentic):
+            found = {"kind": "key", "theirs": None, "ours": self.cfg.key_id}
+        else:
+            return  # not an envelope at all: says nothing about the Pi
+        found["received"] = time.time()
+        self._unreadable = found
 
     def _replace_client(self) -> None:
         old = self._client
@@ -181,3 +210,10 @@ class Publisher:
         """The latest authentic status from the Pi:
         `{"status": {...}, "received": <time>, "retained": <bool>}`."""
         return self._status
+
+    def pi_unreadable(self) -> dict | None:
+        """Why the last message on the status topic could not be read, when
+        nothing readable has come since:
+        `{"kind": "format" | "key", "theirs": ..., "ours": ..., "received": <time>}`.
+        A hint only: it rests on bytes anyone on the broker could have sent."""
+        return self._unreadable

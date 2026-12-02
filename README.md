@@ -167,8 +167,8 @@ Build it from the same release the Pi runs (`git checkout <tag>` first). The
 console and the Pi only understand each other when they speak the same
 message format; a release that changes it says so in the changelog, and then
 both have to be upgraded together. Until they match, the Pi ignores what the
-console publishes, and the console shows the Pi as offline or without a
-status.
+console publishes, and both say why: the status strip in the console, and
+`journalctl -u kubusd` on the Pi.
 
 The image runs gunicorn as an unprivileged user and keeps its database in a
 Docker volume. Put a reverse proxy with HTTPS in front of it for anything but
@@ -177,7 +177,12 @@ by an admin; a password an admin chose has to be replaced at first login.
 
 The strip at the top of the Patterns and Admin pages is what the Pi last
 reported: online or not, what it shows, and anything that needs attention (a
-refused message, an LED driver that does not answer, an unset clock).
+refused message, an LED driver that does not answer, an unset clock, a Pi on
+another release than the console). When the console cannot read the Pi's
+status at all, the strip says what is wrong with it: another message format
+(the two run different releases) or another key (`PAYLOAD_KEY` or `KEY_ID`
+differ). On a public broker such a message can also be somebody else's, so it
+is a hint, and it is not shown while the Pi's own status keeps arriving.
 
 ## What the broker can and cannot do
 

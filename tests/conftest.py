@@ -38,6 +38,7 @@ def make_fake_publisher(cfg, db):
             self.sent = []      # (topic, message, retain)
             self.fail = None    # an exception to raise instead of sending
             self.report = None  # what pi_status() returns
+            self.unreadable = None  # what pi_unreadable() returns
 
         def start(self):
             pass
@@ -51,6 +52,9 @@ def make_fake_publisher(cfg, db):
 
         def pi_status(self):
             return self.report
+
+        def pi_unreadable(self):
+            return self.unreadable
 
     return FakePublisher(cfg, db)
 

@@ -27,7 +27,7 @@ from console.db import ConsoleDB
 from console.publisher import NotConnected, Publisher, PublishError, TooLarge, Unconfirmed
 from console.ratelimit import RateLimiter
 from shared import animation, schema
-from shared.version import release_version
+from shared.version import is_release, release_version
 
 log = logging.getLogger("console")
 
@@ -289,10 +289,21 @@ def _password_ok(password: str) -> bool:
 
 # ---- Pi status ----
 
+def _unreadable(found, now: float) -> dict | None:
+    """The publisher's note on a status message it could not read, checked
+    and aged for the UI."""
+    if not isinstance(found, dict) or found.get("kind") not in ("format", "key"):
+        return None
+    received = found.get("received")
+    return {"kind": found["kind"], "theirs": found.get("theirs"), "ours": found.get("ours"),
+            "age": max(0, int(now - received)) if isinstance(received, (int, float)) else 0}
+
+
 def pi_summary(ctx, now: float | None = None) -> dict:
     """What the Pi last reported, boiled down for the UI."""
     now = time.time() if now is None else now
-    summary = {"broker": bool(ctx.publisher.connected), "state": "unknown"}
+    summary = {"broker": bool(ctx.publisher.connected), "state": "unknown",
+               "unreadable": _unreadable(ctx.publisher.pi_unreadable(), now)}
     report = ctx.publisher.pi_status()
     if not report or not isinstance(report.get("status"), dict):
         return summary
@@ -311,6 +322,10 @@ def pi_summary(ctx, now: float | None = None) -> dict:
         stopped = status.get("stopping") is True  # its last word before a clean stop
         summary["state"] = "offline" if late or stopped else "online"
         summary["age"] = max(0, int(age))
+    if summary["state"] == "online":
+        # the Pi's own status is fresh: whatever else lands on its topic (the
+        # broker is public) is not the Pi failing to match this console
+        summary["unreadable"] = None
     pattern = status.get("pattern")
     active = ctx.db.get_active()
     if isinstance(pattern, dict) and isinstance(pattern.get("id"), str):
@@ -323,8 +338,12 @@ def pi_summary(ctx, now: float | None = None) -> dict:
     sign = status.get("sign") if isinstance(status.get("sign"), dict) else {}
     output = status.get("output") if isinstance(status.get("output"), dict) else {}
     reject = status.get("reject") if isinstance(status.get("reject"), dict) else None
+    version = str(status.get("v", ""))[:40]
     summary.update(
-        version=str(status.get("v", ""))[:40],
+        version=version,
+        console_version=ctx.version,
+        other_release=(is_release(version) and is_release(ctx.version)
+                       and version != ctx.version),
         clock=status.get("clock") is True,
         sign_on=sign.get("on") is True,
         sign_override=sign.get("override") if isinstance(sign.get("override"), dict) else None,
@@ -352,6 +371,29 @@ def _age(seconds: int) -> str:
     return i18n.t("{n} d", n=seconds // 86400)
 
 
+def _unreadable_note(found: dict | None) -> str | None:
+    """Why the console cannot read what is on the Pi's status topic: a Pi on
+    another release, or one with another key. Worded as a hint, because on a
+    public broker the message may be somebody else's."""
+    if not found:
+        return None
+    t = i18n.t
+    age = _age(found["age"])
+    if found["kind"] == "format":
+        return t("The last message on the Pi's status topic ({age} ago) is in message "
+                 "format {theirs}; this console uses format {ours}. The Pi and the "
+                 "console probably run different releases: install the same release on "
+                 "both.", age=age, theirs=found["theirs"], ours=found["ours"])
+    if isinstance(found["theirs"], str):
+        return t("The last message on the Pi's status topic ({age} ago) uses key id "
+                 "{theirs}; this console uses {ours}. If it is from the Pi, KEY_ID "
+                 "differs: it must be the same on both sides, with the same "
+                 "PAYLOAD_KEY.", age=age, theirs=found["theirs"], ours=found["ours"])
+    return t("The last message on the Pi's status topic ({age} ago) cannot be opened "
+             "with this console's key. If it is from the Pi, PAYLOAD_KEY differs: it "
+             "must be the same on both sides.", age=age)
+
+
 def pi_view(summary: dict) -> dict:
     """The summary as text in the user's language: a level (ok, warn,
     error), a headline and notes about anything that needs attention."""
@@ -360,8 +402,10 @@ def pi_view(summary: dict) -> dict:
         return {"level": "error", "headline": t("No connection to the MQTT broker."),
                 "notes": [t("Nothing can be published until the connection is back.")]}
     state = summary["state"]
+    mismatch = _unreadable_note(summary["unreadable"])
     if state == "unknown":
-        return {"level": "warn", "headline": t("No status from the Pi yet."), "notes": []}
+        return {"level": "warn", "headline": t("No status from the Pi yet."),
+                "notes": [mismatch] if mismatch else []}
     showing = summary["pattern"] or t("the default show")
     parts = [t("showing: {pattern}", pattern=showing),
              t("sign on") if summary["sign_on"] else t("sign off")]
@@ -374,7 +418,11 @@ def pi_view(summary: dict) -> dict:
                                  age=_age(summary["age"]))
     else:
         level, lead = "warn", t("Pi status of unknown age")
-    notes = []
+    notes = [mismatch] if mismatch else []
+    if summary["other_release"]:
+        notes.append(t("The Pi runs {pi}, this console {console}. Keep both on the "
+                       "same release.", pi=summary["version"],
+                       console=summary["console_version"]))
     if not summary["in_sync"]:
         notes.append(t("The Pi is not showing what the console published last."))
     if not summary["output_ok"]:

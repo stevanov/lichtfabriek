@@ -92,7 +92,11 @@ The console is deployed from the repo with Docker (`docker compose up -d
 
 A release that changes the message format (the envelope version, a new
 message kind) needs the console and the Pi upgraded together: say so in the
-changelog.
+changelog. While only one of them runs it, each says so: the console in its
+status strip, kubusd in its log. A new envelope version is the next number
+(`ENVELOPE_VERSION` in `shared/crypto.py`); the first byte of an envelope
+stays the version in every release, which is how the other side recognises
+it.
 
 ## Rollback
 
