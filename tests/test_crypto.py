@@ -125,11 +125,24 @@ def test_counter_range():
 
 
 def test_next_counter_follows_the_clock_and_never_goes_back():
-    assert crypto.next_counter(None, now=1000.0) == 1_000_000
-    assert crypto.next_counter(5, now=1000.0) == 1_000_000
-    # the clock stepped back, or two messages in the same millisecond
-    assert crypto.next_counter(1_000_000, now=1000.0) == 1_000_001
-    assert crypto.next_counter(2_000_000, now=1000.0) == 2_000_001
+    assert crypto.TICKS_PER_SECOND == 1_000_000
+    assert crypto.next_counter(None, now=1000.0) == 1_000_000_000
+    assert crypto.next_counter(5, now=1000.0) == 1_000_000_000
+    # the clock stepped back, or two messages in the same microsecond
+    assert crypto.next_counter(1_000_000_000, now=1000.0) == 1_000_000_001
+    assert crypto.next_counter(2_000_000_000, now=1000.0) == 2_000_000_001
+
+
+def test_a_burst_does_not_run_the_counter_ahead_of_the_clock():
+    """With millisecond ticks, 400 messages in 200 ms left the counter 200 ms
+    in the future: a sender that then lost its state restarted below it and
+    was refused as a replay. (Found by CI: only a fast disk is quick enough.)"""
+    start, counter = 1_800_000_000.0, None
+    for i in range(400):                                  # 2000 messages a second
+        counter = crypto.next_counter(counter, now=start + i * 0.0005)
+    burst_end = start + 400 * 0.0005
+    assert counter <= burst_end * crypto.TICKS_PER_SECOND, "never ahead of the clock"
+    assert crypto.next_counter(None, now=burst_end + 0.001) > counter
 
 
 def test_a_sender_that_lost_its_state_is_still_accepted():

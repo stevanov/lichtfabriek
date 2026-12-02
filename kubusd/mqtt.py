@@ -119,8 +119,9 @@ class StatusReporter(threading.Thread):
     MIN_GAP = 2.0
     # The counter must keep rising across reboots, also while the clock is
     # wrong. Rather than a database write per heartbeat, a block of counters
-    # is reserved ahead and the reservation is all that is stored.
-    RESERVE_MS = 6 * 3600 * 1000
+    # (six hours of clock) is reserved ahead and the reservation is all that
+    # is stored.
+    RESERVE = 6 * 3600 * crypto.TICKS_PER_SECOND
 
     def __init__(self, link: MqttLink, controller, output, db, interval: int):
         super().__init__(name="status", daemon=True)
@@ -179,7 +180,7 @@ class StatusReporter(threading.Thread):
     def _next_counter(self) -> int:
         counter = crypto.next_counter(self._last)
         if counter >= self._reserved:
-            self._reserved = counter + self.RESERVE_MS
+            self._reserved = counter + self.RESERVE
             try:
                 self._db.kv_set("status_counter", str(self._reserved))
             except Exception as e:  # noqa: BLE001

@@ -9,7 +9,7 @@ import pytest
 from console import db as dbmod
 from console import passwords
 from console.db import ConsoleDB
-from shared import schema
+from shared import crypto, schema
 
 STEPS = schema.canonical_steps(
     [{"duration_s": 3, "cubes": {"0": {"primitive": "rainbow", "params": {}}}}])
@@ -170,7 +170,7 @@ def test_counter_follows_the_clock_and_survives_restarts(tmp_path, monkeypatch):
     path = str(tmp_path / "c.db")
     db = ConsoleDB(path, iterations=1000)
     first = db.next_counter()
-    assert abs(first / 1000 - time.time()) < 5
+    assert abs(first / crypto.TICKS_PER_SECOND - time.time()) < 5
     burst = [db.next_counter() for _ in range(50)]
     assert burst == sorted(set(burst)) and burst[0] > first
     db.close()
@@ -182,11 +182,12 @@ def test_counter_follows_the_clock_and_survives_restarts(tmp_path, monkeypatch):
 
 def test_a_console_that_lost_its_database_still_counts_higher(tmp_path):
     """The blocker: a fresh console restarted at 1 and the Pi, having seen
-    400, refused everything while the console reported 'published'."""
+    400, refused everything while the console reported 'published'. Also
+    right after a burst, however fast the disk is."""
     old = ConsoleDB(str(tmp_path / "old.db"), iterations=1000)
     seen_by_pi = [old.next_counter() for _ in range(400)][-1]
     old.close()
-    time.sleep(0.01)
+    assert seen_by_pi <= time.time() * crypto.TICKS_PER_SECOND, "not ahead of the clock"
     fresh = ConsoleDB(str(tmp_path / "fresh.db"), iterations=1000)
     assert fresh.next_counter() > seen_by_pi
     fresh.close()

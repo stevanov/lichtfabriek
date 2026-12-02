@@ -262,7 +262,7 @@ class ConsoleDB:
     # ---- publish counter (V13) ----
 
     def next_counter(self) -> int:
-        """Take the next message counter: the clock in milliseconds, and
+        """Take the next message counter: the clock in microseconds, and
         always above the last one, across restarts."""
         with self.transaction():
             row = self.conn.execute(

@@ -244,7 +244,7 @@ def test_status_counters_rise_across_restarts_even_with_a_wrong_clock(tmp_path, 
         reporter.publish()
     counters = [open_status(cfg, p).counter for _, p, _, _ in client.published]
     assert counters == sorted(set(counters)), "strictly rising"
-    assert abs(counters[0] / 1000 - time.time()) < 5, "normally the clock in ms"
+    assert abs(counters[0] / crypto.TICKS_PER_SECOND - time.time()) < 5, "normally the clock"
     writes = []
     monkeypatch.setattr(db, "kv_set", lambda k, v: writes.append((k, v)))
     for _ in range(20):
