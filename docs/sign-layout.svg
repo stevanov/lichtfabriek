@@ -1,17 +1,17 @@
 <svg width="100%" viewBox="0 0 380 530" role="img" xmlns="http://www.w3.org/2000/svg">
 <title>Stads Fabriek LED stack</title>
-<desc>Three stacked IBC containers with a metal frame, a sign, and a black LED board on top where a hammer pivots from its handle end on the right, swings its head down to the left onto an anvil, sparks, then jumps back up.</desc>
+<desc>Three stacked IBC containers with a metal frame, a sign, and a black LED board on top where a hammer pivots from its handle end on the right, swings its head down to the left onto an anvil, sparks, then jumps back up. Timing as in shared/animation.py: raised 1.2 s, mid-swing 0.5 s, impact 0.4 s, sparks 0.5 s, rest 0.4 s.</desc>
 <defs>
 <pattern id="grid" width="18" height="18" patternUnits="userSpaceOnUse"><path d="M18 0H0V18" fill="none" stroke="#555" stroke-width="0.6"/></pattern>
 <style>
 .hm{transform-origin:170px 118px}
 .sp{opacity:0}
 @media (prefers-reduced-motion:no-preference){
-.hm{animation:sw 3.2s infinite;animation-timing-function:step-end}
-.sp{animation:sk 3.2s infinite;animation-timing-function:step-end}
+.hm{animation:sw 3s infinite;animation-timing-function:step-end}
+.sp{animation:sk 3s infinite;animation-timing-function:step-end}
 }
-@keyframes sw{0%{transform:rotate(0deg)}22%{transform:rotate(-45deg)}44%{transform:rotate(-90deg)}100%{transform:rotate(-90deg)}}
-@keyframes sk{0%{opacity:0}65%{opacity:1}78%{opacity:0}100%{opacity:0}}
+@keyframes sw{0%{transform:rotate(0deg)}40%{transform:rotate(-45deg)}56.667%{transform:rotate(-90deg)}100%{transform:rotate(-90deg)}}
+@keyframes sk{0%{opacity:0}70%{opacity:1}86.667%{opacity:0}100%{opacity:0}}
 </style>
 </defs>
 <rect x="40" y="20" width="160" height="170" fill="#111"/>
