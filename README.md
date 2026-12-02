@@ -103,7 +103,7 @@ Raspberry Pi OS Lite, **32-bit** (the Pi Zero W cannot run 64-bit), Trixie or
 Bookworm. Releases are public, so nothing needs an account.
 
 ```bash
-TAG=v26.11_0.0-beta1    # example: the release to install (any tag after alpha4)
+TAG=v26.11_0.0-beta1    # the release to install: this one or any newer tag
 curl -fsSLO "https://raw.githubusercontent.com/stevanov/lichtfabriek/$TAG/deploy/install.sh"
 sudo KUBUSD_VERSION="$TAG" bash install.sh
 ```

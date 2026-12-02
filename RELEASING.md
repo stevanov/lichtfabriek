@@ -71,15 +71,19 @@ systemd, and a build of the console image.
 4. Push master + the tag.
 5. The release on GitHub is made by `.github/workflows/release.yml` when the
    tag arrives: it runs the tests, builds the release files and publishes
-   them (marked pre-release for alpha/beta/rc). `deploy/install.sh` on the Pi
+   them (marked pre-release for alpha/beta/rc), with that version's section
+   of `CHANGELOG.md` as the release notes. `deploy/install.sh` on the Pi
    downloads exactly these, by name:
 
    - `lichtfabriek-<tag>.tar.gz` — `kubusd/`, `shared/`, `deploy/` and what
      else the Pi needs; not the console, not the tests
    - `lichtfabriek-<tag>.sha256` — its checksum
 
-   To do it by hand instead: `deploy/build-release.sh <tag>` writes both files
-   to `dist/`; attach them to a release for that tag
+   If that run fails, fix the cause and run the workflow again for the same
+   tag ("Run workflow" on the Actions page, with the tag as input): the tag
+   itself is never moved. To do it by hand instead:
+   `deploy/build-release.sh <tag>` writes the files to `dist/`; attach the
+   tarball, the checksum and `deploy/install.sh` to a release for that tag
    (`https://github.com/stevanov/lichtfabriek`).
 6. Announce in the makerspace channel.
 

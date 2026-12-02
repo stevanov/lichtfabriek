@@ -99,6 +99,29 @@ def test_checksum_file_is_what_sha256sum_expects(release):
     run(["sha256sum", "-c", checksum.name], tarball.parent)
 
 
+def test_release_notes_are_this_versions_changelog_section(source, release):
+    """The release page shows what the changelog says about the version."""
+    import re
+
+    tarball, _, version = release
+    notes = (tarball.parent / f"lichtfabriek-{version}.notes.md").read_text()
+    changelog = (REPO / "CHANGELOG.md").read_text()
+    section = re.search(rf"^## {re.escape(version)}\b[^\n]*\n(.*?)(?=^## |\Z)", changelog,
+                        re.S | re.M)
+    assert section, f"CHANGELOG.md has no section for {version}"
+    # the same words, with the 80-column wrapping undone: a release page
+    # would show every line break
+    assert notes.split() == section.group(1).split()
+    assert notes.strip() and "\n## " not in notes
+    blocks = [b for b in notes.split("\n\n") if b.strip()]
+    wrapped = [b for b in blocks
+               if any(not line.lstrip().startswith(("-", "*", "#"))
+                      for line in b.strip().split("\n")[1:])]
+    assert not wrapped, f"still wrapped: {wrapped[0][:80]!r}"
+    with tarfile.open(tarball) as tar:
+        assert not [n for n in tar.getnames() if n.endswith(".notes.md")]
+
+
 def test_release_build_is_reproducible(source, release):
     tarball, _, _ = release
     before = tarball.read_bytes()
@@ -292,6 +315,8 @@ def test_upgrade_rollback_and_pruning(pi, source, release):
     try:
         second_tar, _ = build(source, "v99.02_0.0-rc1")
         third_tar, _ = build(source, "v99.02_0.0")
+        notes = second_tar.parent / "lichtfabriek-v99.02_0.0-rc1.notes.md"
+        assert notes.read_text() == "", "no changelog section: empty notes, still a build"
         pi.install(KUBUSD_TARBALL=second_tar, KUBUSD_SKIP_APT=1)
         assert (pi.current(), pi.previous()) == ("v99.02_0.0-rc1", first)
         assert pi.releases() == sorted([first, "v99.02_0.0-rc1"])

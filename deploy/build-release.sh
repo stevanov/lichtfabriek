@@ -3,6 +3,8 @@
 #
 #   dist/lichtfabriek-<version>.tar.gz   what the Pi needs, nothing else
 #   dist/lichtfabriek-<version>.sha256   its checksum, as 'sha256sum -c' reads it
+#   dist/lichtfabriek-<version>.notes.md that version's section of CHANGELOG.md,
+#                                        for the release page (not for the Pi)
 #
 #   deploy/build-release.sh [git-ref]    default: HEAD
 #
@@ -36,6 +38,22 @@ git archive --format=tar --prefix="$NAME/" "$REF" -- \
     kubusd shared deploy requirements.txt VERSION LICENSE README.md CHANGELOG.md \
   | gzip -n -9 > "dist/$NAME.tar.gz"
 ( cd dist && sha256sum "$NAME.tar.gz" > "$NAME.sha256" )
+# Everything under the heading '## <version> ...' up to the next '## '. The
+# changelog is wrapped at 80 columns and a release page keeps line breaks, so
+# paragraphs and list items are joined into one line each.
+git show "$REF:CHANGELOG.md" 2>/dev/null | awk -v version="$VERSION" '
+  function flush() { if (held != "") { print held; held = "" } }
+  /^## /               { flush(); found = ($2 == version); next }
+  !found               { next }
+  /^```/               { flush(); code = !code; print; next }
+  code                 { print; next }
+  /^[[:space:]]*$/     { flush(); print ""; next }
+  /^#/                 { flush(); print; next }
+  /^[[:space:]]*[-*] / { flush(); held = $0; next }
+  { line = $0; sub(/^[[:space:]]+/, "", line); held = (held == "" ? $0 : held " " line) }
+  END                  { flush() }
+' > "dist/$NAME.notes.md" || true
 
 echo "dist/$NAME.tar.gz"
 echo "dist/$NAME.sha256"
+echo "dist/$NAME.notes.md"

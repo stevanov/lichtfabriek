@@ -1,11 +1,20 @@
 name: Release
 
-# Pushing a version tag builds the release files deploy/install.sh downloads
-# and publishes them as a GitHub release. Tags are made on master as
-# RELEASING.md describes; nothing here creates or moves a tag.
+# Builds the release files deploy/install.sh downloads and publishes them as
+# a GitHub release, with that version's CHANGELOG section as the notes.
+#
+# - Pushing a version tag does it for that tag. Tags are made on master as
+#   RELEASING.md describes; nothing here creates or moves a tag.
+# - "Run workflow" does it again for an existing tag, for when a run failed:
+#   a tag is never moved, so the release has to be repeatable.
 on:
   push:
     tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing version tag to build and publish
+        required: true
 
 permissions:
   contents: write
@@ -13,8 +22,12 @@ permissions:
 jobs:
   release:
     runs-on: ubuntu-latest
+    env:
+      TAG: ${{ inputs.tag || github.ref_name }}
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: refs/tags/${{ inputs.tag || github.ref_name }}
       - uses: actions/setup-python@v7
         with:
           python-version: "3.13"
@@ -24,12 +37,22 @@ jobs:
       - run: pip install -r requirements-dev.txt
       - run: python -m pytest -q
       - name: Build the release files
-        run: deploy/build-release.sh "$GITHUB_REF_NAME"
+        run: deploy/build-release.sh "$TAG"
       - name: Publish
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          flags=""
-          case "$GITHUB_REF_NAME" in *-alpha*|*-beta*|*-rc*) flags="--prerelease" ;; esac
-          gh release create "$GITHUB_REF_NAME" dist/* deploy/install.sh \
-            --title "$GITHUB_REF_NAME" --generate-notes --verify-tag $flags
+          files=("dist/lichtfabriek-$TAG.tar.gz" "dist/lichtfabriek-$TAG.sha256" deploy/install.sh)
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            # the release is there already: put the files (back) in place
+            gh release upload "$TAG" "${files[@]}" --clobber
+            exit 0
+          fi
+          flags=(--title "$TAG" --verify-tag)
+          case "$TAG" in *-alpha*|*-beta*|*-rc*) flags+=(--prerelease) ;; esac
+          if [ -s "dist/lichtfabriek-$TAG.notes.md" ]; then
+            flags+=(--notes-file "dist/lichtfabriek-$TAG.notes.md")
+          else
+            flags+=(--generate-notes)
+          fi
+          gh release create "$TAG" "${files[@]}" "${flags[@]}"

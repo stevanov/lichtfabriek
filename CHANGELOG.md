@@ -1,13 +1,18 @@
 # Changelog
 
 All notable changes to Lichtfabriek. Format: reverse chronological.
-Versions follow `RELEASING.md` (v26.11_0.0-alphaN → … → v26.11_0.0).
+Versions follow `RELEASING.md` (v26.11_0.0-alphaN → betaN → rcN → v26.11_0.0).
 
-## Unreleased
+## v26.11_0.0-beta1 — 2026-12-02
 
 Fixes for the full review of 2026-12-02 (bug list: SPEC.md §B). Until now no
 release could actually be installed and run on a Pi; this one is the first
 that can.
+
+A beta: feature-complete and verified in CI (the tests, an install under a
+real systemd, the console image), but not yet run on a Pi with the cubes and
+the sign attached. That field test is what stands between this and a release
+candidate.
 
 **Upgrade the console and the Pi together.** The message envelope changed
 (v2), so an older console and a newer kubusd, or the other way round, do not
@@ -77,7 +82,8 @@ understand each other.
   `--rollback`, install from a local file.
 - **A console with a new database was refused by the Pi forever** (its
   counter restarted at 1) while reporting "published". Counters now follow
-  the clock.
+  the clock, in microseconds, so not even a burst of messages can leave a
+  restarted console below what it sent before.
 - The envelope's timestamp could be rewritten by anyone; the envelope now
   authenticates every header field and the timestamp window is gone (the Pi
   has no clock to check it against).
