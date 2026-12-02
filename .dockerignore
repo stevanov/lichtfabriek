@@ -1,0 +1,21 @@
+# Keep secrets, state and everything the console image does not need out of
+# the build context. console/.env in particular must never reach an image (V9).
+.git
+.github
+.venv
+.pytest_cache
+**/__pycache__
+**/*.pyc
+**/.env
+**/*.db
+**/*.db-wal
+**/*.db-shm
+data
+dist
+docs
+deploy
+kubusd
+tests
+*worktrees*
+.worktrees*
+*.md

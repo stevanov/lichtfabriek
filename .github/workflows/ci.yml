@@ -1,0 +1,100 @@
+name: CI
+
+on:
+  push:
+    branches: [devel, master, "feature/**"]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: tests (Python ${{ matrix.python }}${{ matrix.paho && format(', paho {0}', matrix.paho) || '' }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # 3.11 = Raspberry Pi OS Bookworm, 3.13 = Trixie
+        python: ["3.11", "3.12", "3.13"]
+        paho: [""]
+        include:
+          # Bookworm ships paho-mqtt 1.6: both client APIs must keep working
+          - python: "3.11"
+            paho: "<2"
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ matrix.python }}
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      # the plugin turns each failing test into an annotation on the run page
+      - run: pip install -r requirements-dev.txt pytest-github-actions-annotate-failures
+      - if: matrix.paho
+        run: pip install "paho-mqtt${{ matrix.paho }}"
+      - run: python -m pytest -q
+
+  scripts:
+    name: shell scripts
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: shellcheck deploy/install.sh deploy/build-release.sh
+      - run: test -x deploy/install.sh -a -x deploy/build-release.sh
+
+  install:
+    name: install on a real systemd
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Build the release files
+        run: deploy/build-release.sh
+      - name: Install (no key yet, so it must not start)
+        run: |
+          sudo KUBUSD_TARBALL="$(ls dist/*.tar.gz)" deploy/install.sh
+          if systemctl is-active --quiet kubusd; then echo "started without a key"; exit 1; fi
+      - name: Configure and install again (upgrade path, now it starts)
+        run: |
+          key="$(cd /opt/lichtfabriek/current && sudo .venv/bin/python -m kubusd keygen)"
+          sudo sed -i -e "s|^PAYLOAD_KEY=.*|PAYLOAD_KEY=$key|" \
+                      -e "s|^OUTPUT_DRIVER=.*|OUTPUT_DRIVER=null|" \
+                      -e "s|^MQTT_PORT=.*|MQTT_PORT=1|" /opt/lichtfabriek/kubusd.env
+          sudo KUBUSD_TARBALL="$(ls dist/*.tar.gz)" deploy/install.sh
+          systemctl is-active kubusd
+      - name: Still running after the watchdog timeout
+        run: |
+          sleep 75
+          systemctl is-active kubusd
+          test "$(systemctl show kubusd -p NRestarts --value)" = "0"
+          sudo test -s /opt/lichtfabriek/data/kubusd.db
+      - name: A broken config stops it for good instead of looping
+        run: |
+          sudo sed -i -e "s|^PAYLOAD_KEY=.*|PAYLOAD_KEY=short|" /opt/lichtfabriek/kubusd.env
+          if sudo systemctl restart kubusd; then echo "started with a bad key"; exit 1; fi
+          sleep 8
+          test "$(systemctl show kubusd -p NRestarts --value)" = "0"
+      - if: always()
+        run: sudo journalctl -u kubusd --no-pager | tail -n 60
+
+  image:
+    name: console image
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: docker build -f console/Dockerfile -t lichtfabriek-console .
+      - name: Starts, answers, and runs unprivileged
+        run: |
+          key="$(python3 -c 'import base64, os; print(base64.b64encode(os.urandom(32)).decode())')"
+          docker run -d --name console -p 5001:5001 \
+            -e PAYLOAD_KEY="$key" -e SECRET_KEY="$(openssl rand -hex 32)" \
+            -e ADMIN_PASSWORD="ci-admin-password" -e MQTT_PORT=1 lichtfabriek-console
+          for _ in $(seq 20); do curl -fsS http://127.0.0.1:5001/healthz && break; sleep 1; done
+          curl -fsS http://127.0.0.1:5001/login | grep -q Lichtfabriek
+          test "$(docker exec console id -u)" != "0"
+          for path in /app/console/.env /app/tests /app/kubusd /app/.git; do
+            if docker exec console test -e "$path"; then echo "$path is in the image"; exit 1; fi
+          done
+      - if: always()
+        run: docker logs console || true

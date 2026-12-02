@@ -1,8 +1,22 @@
-"""Lichtfabriek shared payload crypto.
+"""Lichtfabriek payload crypto: one authenticated envelope for every message.
 
-AEAD-only (V9, V12): ChaCha20-Poly1305 via PyNaCl, fallback AES-GCM via
-cryptography. Random nonce per message, topic bound as associated data,
-key_id in every message, monotonic counter + timestamp window (V13).
+Envelope v2:
+
+    version(1)=2 | key_id_len(1) | key_id | counter(8, big-endian)
+        | nonce(12) | ciphertext + tag(16)
+
+Cipher: ChaCha20-Poly1305 (IETF) with a random nonce (V9). PyNaCl is the
+preferred backend; `cryptography` provides the same cipher where PyNaCl is
+missing, so both ends always interoperate. The topic and the whole header
+(version, key_id, counter) are bound as associated data: nothing in an
+envelope can be changed or moved to another topic without the key.
+
+Replay protection (V13) is the counter alone: a receiver accepts a counter
+only when it is above the last one it accepted on that topic. The sender
+takes its counter from its clock in microseconds (`next_counter`), so a
+sender that lost its state still counts above everything it sent before. The
+receiver never compares against its own clock, which a Pi without an RTC
+cannot trust.
 """
 
 from __future__ import annotations
@@ -12,163 +26,194 @@ import hashlib
 import hmac
 import json
 import os
+import re
 import time
 from dataclasses import dataclass
 
-try:  # preferred: ChaCha20-Poly1305 via PyNaCl
-    from nacl.bindings import (
-        crypto_aead_chacha20poly1305_ietf_decrypt,
-        crypto_aead_chacha20poly1305_ietf_encrypt,
-    )
+ENVELOPE_VERSION = 2
+MIN_KEY_LENGTH = 32
+MAX_COUNTER = 2**63 - 1
+# Counter ticks per second of the sender's clock. Microseconds, not
+# milliseconds: a burst of messages moves the counter one tick each, and it
+# must not get ahead of the clock, or a sender that then lost its state would
+# start below what it already sent. A million messages a second will not
+# happen.
+TICKS_PER_SECOND = 1_000_000
 
-    _PRIMITIVE = "chacha20-poly1305"
-except ImportError:  # fallback: AES-GCM via cryptography (V9)
-    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
-
-    _PRIMITIVE = "aes-256-gcm"
-
-_NONCEBYTES = 12
-_ABYTES = 16
-_VERSION = 1
-MAX_CLOCK_SKEW = 300  # seconds, timestamp window (V13)
-
-AAD_TOPIC_KEY = b"lichtfabriek-topic"
+_NONCE_BYTES = 12
+_TAG_BYTES = 16
+_AAD_LABEL = b"lichtfabriek-v2"
+_KDF_LABEL = b"lichtfabriek payload key v2\x00"
+_KEY_ID_RE = re.compile(r"^[A-Za-z0-9_.-]{1,32}$")
+_MIN_ENVELOPE = 2 + 1 + 8 + _NONCE_BYTES + _TAG_BYTES
 
 
-def derive_key(secret: str, key_id: str) -> bytes:
-    """Derive a 32-byte key from the shared secret + key_id (HKDF-ish, hmac-sha256)."""
-    return hmac.new(secret.encode(), key_id.encode(), hashlib.sha256).digest()
-
-
-def new_key() -> str:
-    """Generate a new random shared key, base64 (for .env)."""
-    return base64.b64encode(os.urandom(32)).decode()
-
-
-def _encrypt_impl(key: bytes, nonce: bytes, plaintext: bytes, aad: bytes) -> bytes:
-    if _PRIMITIVE == "chacha20-poly1305":
-        return crypto_aead_chacha20poly1305_ietf_encrypt(plaintext, aad, nonce, key)
-    aes = AESGCM(key)
-    return aes.encrypt(nonce, plaintext, aad)
-
-
-def _decrypt_impl(key: bytes, nonce: bytes, ciphertext: bytes, aad: bytes) -> bytes:
-    if _PRIMITIVE == "chacha20-poly1305":
-        return crypto_aead_chacha20poly1305_ietf_decrypt(
-            ciphertext, aad, nonce, key
+def _load_backends() -> dict:
+    """name -> (encrypt, decrypt), each taking (key, nonce, data, aad)."""
+    found = {}
+    try:
+        from nacl.bindings import (
+            crypto_aead_chacha20poly1305_ietf_decrypt as nacl_decrypt,
+            crypto_aead_chacha20poly1305_ietf_encrypt as nacl_encrypt,
         )
-    aes = AESGCM(key)
-    return aes.decrypt(nonce, ciphertext, aad)
+
+        found["pynacl"] = (
+            lambda key, nonce, data, aad: nacl_encrypt(data, aad, nonce, key),
+            lambda key, nonce, data, aad: nacl_decrypt(data, aad, nonce, key),
+        )
+    except ImportError:
+        pass
+    try:
+        from cryptography.hazmat.primitives.ciphers.aead import ChaCha20Poly1305
+
+        found["cryptography"] = (
+            lambda key, nonce, data, aad: ChaCha20Poly1305(key).encrypt(nonce, data, aad),
+            lambda key, nonce, data, aad: ChaCha20Poly1305(key).decrypt(nonce, data, aad),
+        )
+    except ImportError:
+        pass
+    return found
 
 
-def seal(topic: str, message: dict, secret: str, key_id: str,
-         counter: int, now: float | None = None) -> bytes:
-    """Seal a message dict for a topic: AEAD + topic AAD + nonce + counter.
-
-    Returns a bytes envelope: version|key_id|counter|ts|nonce|ciphertext.
-    """
-    now = time.time() if now is None else now
-    key = derive_key(secret, key_id)
-    payload = json.dumps(message, separators=(",", ":")).encode()
-    aad = AAD_TOPIC_KEY + topic.encode() + counter.to_bytes(8, "big")
-    nonce = os.urandom(_NONCEBYTES)
-    ct = _encrypt_impl(key, nonce, payload, aad)
-    env = (
-        bytes([_VERSION])
-        + len(key_id).to_bytes(1, "big")
-        + key_id.encode()
-        + counter.to_bytes(8, "big")
-        + int(now).to_bytes(8, "big")
-        + nonce
-        + ct
-    )
-    return env
+BACKENDS = _load_backends()
+if not BACKENDS:
+    raise ImportError(
+        "payload crypto needs PyNaCl (python3-nacl) or the cryptography package")
+BACKEND = "pynacl" if "pynacl" in BACKENDS else next(iter(BACKENDS))
 
 
 class Reject(Exception):
-    """Message rejected (bad auth, stale, replay, malformed). Reason in str()."""
+    """Envelope rejected (malformed, unknown key, bad auth, replay)."""
 
 
-def open_envelope(topic: str, envelope: bytes, secret: str,
-                  keys: dict[str, str] | None = None,
-                  last_counter: int = -1, now: float | None = None,
-                  max_clock_skew: float = MAX_CLOCK_SKEW,
-                  check_timestamp: bool = True) -> PayloadAuth:
-    """Authenticate + decrypt an envelope for a topic.
+class Replay(Reject):
+    """An authentic envelope whose counter is not above the last accepted one."""
 
-    Returns PayloadAuth(message, counter). keys: key_id -> secret, for
-    rotation (V9). last_counter: reject counters <= this (V13).
-    Raises Reject on any failure.
-    """
-    now = time.time() if now is None else now
-    if len(envelope) < 1 + 1 + 8 + 8 + _NONCEBYTES + _ABYTES:
-        raise Reject("envelope too short")
-    ver = envelope[0]
-    if ver != _VERSION:
-        raise Reject(f"unsupported envelope version {ver}")
-    kid_len = envelope[1]
-    if not (0 < kid_len <= 32):
-        raise Reject("bad key_id length")
-    off = 2
-    try:
-        key_id = envelope[off:off + kid_len].decode()
-    except UnicodeDecodeError:
-        # review 2026-11-26: a hostile non-UTF-8 key_id must not escape the
-        # Reject path (it used to raise out of open_envelope entirely)
-        raise Reject("key_id not valid UTF-8")
-    off += kid_len
-    counter = int.from_bytes(envelope[off:off + 8], "big")
-    off += 8
-    ts = int.from_bytes(envelope[off:off + 8], "big")
-    off += 8
-    nonce = envelope[off:off + _NONCEBYTES]
-    ct = envelope[off + _NONCEBYTES:]
-    if keys is None:
-        key = derive_key(secret, key_id)
-    else:
-        try:
-            key = derive_key(keys[key_id], key_id)
-        except KeyError:
-            raise Reject(f"unknown key_id {key_id!r}")
-    # replay + clock window (V13). The timestamp check can be skipped for
-    # RETAINED messages (queued while the Pi was offline — review 2026-11-26)
-    # and when the local clock looks unsynced (no RTC on the Pi, V18):
-    # the per-topic replay counter still orders those.
-    if counter <= last_counter:
-        raise Reject(f"replay: counter {counter} <= {last_counter}")
-    if check_timestamp and abs(now - ts) > max_clock_skew:
-        raise Reject(f"timestamp outside window: {ts} vs now {int(now)}")
-    aad = AAD_TOPIC_KEY + topic.encode() + counter.to_bytes(8, "big")
-    try:
-        plaintext = _decrypt_impl(key, nonce, ct, aad)
-    except Exception:
-        raise Reject("AEAD auth failed")
-    try:
-        msg = json.loads(plaintext.decode())
-    except (ValueError, UnicodeDecodeError):
-        raise Reject("payload not valid JSON")
-    if not isinstance(msg, dict):
-        raise Reject("payload not an object")
-    return PayloadAuth(message=msg, counter=counter)
+    def __init__(self, counter: int, last: int):
+        super().__init__(f"replay: counter {counter} is not above {last}")
+        self.counter = counter
+        self.last = last
 
 
-def newest_counter(envs: list[tuple[str, bytes]]) -> int:
-    """For a set of candidate envelopes on one topic, return the max counter."""
-    best = -1
-    for _, env in envs:
-        if len(env) < 2 + 8:
-            continue
-        kid_len = env[1]
-        off = 2 + kid_len
-        if len(env) < off + 8:
-            continue
-        best = max(best, int.from_bytes(env[off:off + 8], "big"))
-    return best
-
-
-@dataclass
+@dataclass(frozen=True)
 class PayloadAuth:
-    """Result of authenticating a message: plaintext + counter used."""
+    """An authenticated message."""
 
     message: dict
     counter: int
+    key_id: str
+
+    @property
+    def issued_at(self) -> float:
+        """Sender's clock when the message was sealed (seconds since epoch)."""
+        return self.counter / TICKS_PER_SECOND
+
+
+def new_key() -> str:
+    """A fresh random shared key for `.env` (base64 of 32 random bytes)."""
+    return base64.b64encode(os.urandom(32)).decode()
+
+
+def check_key(secret: str, name: str = "PAYLOAD_KEY") -> None:
+    """Refuse a missing or guessable shared key. Raises ValueError.
+
+    The broker is public: anyone can record traffic and try keys offline, so
+    the key has to be long and random, not a word or a placeholder.
+    """
+    if not secret:
+        raise ValueError(f"{name} is required (generate one: python -m kubusd keygen)")
+    if len(secret) < MIN_KEY_LENGTH or len(set(secret)) < 12:
+        raise ValueError(
+            f"{name} is too weak: use a generated key of at least "
+            f"{MIN_KEY_LENGTH} random characters (python -m kubusd keygen)")
+
+
+def check_key_id(key_id: str, name: str = "KEY_ID") -> None:
+    if not isinstance(key_id, str) or not _KEY_ID_RE.match(key_id):
+        raise ValueError(
+            f"{name} must be 1-32 characters from A-Z a-z 0-9 _ . -, got {key_id!r}")
+
+
+def derive_key(secret: str, key_id: str) -> bytes:
+    """The 32-byte cipher key for one (shared secret, key_id) pair."""
+    return hmac.new(secret.encode(), _KDF_LABEL + key_id.encode(),
+                    hashlib.sha256).digest()
+
+
+def next_counter(last: int | None, now: float | None = None) -> int:
+    """The next message counter: the clock in microseconds, never going back.
+
+    `last` is the previous counter this sender used (None when it has none).
+    """
+    ticks = int((time.time() if now is None else now) * TICKS_PER_SECOND)
+    return max(ticks, (-1 if last is None else last) + 1)
+
+
+def _aad(topic: str, header: bytes) -> bytes:
+    topic_bytes = topic.encode()
+    return _AAD_LABEL + len(topic_bytes).to_bytes(2, "big") + topic_bytes + header
+
+
+def seal(topic: str, message: dict, secret: str, key_id: str,
+         counter: int) -> bytes:
+    """Seal `message` for `topic`. Returns the envelope bytes."""
+    check_key_id(key_id, "key_id")
+    if not isinstance(counter, int) or not 0 <= counter <= MAX_COUNTER:
+        raise ValueError(f"counter out of range: {counter!r}")
+    key_id_bytes = key_id.encode()
+    header = (bytes([ENVELOPE_VERSION, len(key_id_bytes)]) + key_id_bytes
+              + counter.to_bytes(8, "big"))
+    plaintext = json.dumps(message, separators=(",", ":"),
+                           allow_nan=False).encode()
+    nonce = os.urandom(_NONCE_BYTES)
+    encrypt = BACKENDS[BACKEND][0]
+    return header + nonce + encrypt(
+        derive_key(secret, key_id), nonce, plaintext, _aad(topic, header))
+
+
+def _no_constants(name: str):
+    raise ValueError(f"{name} is not valid JSON")
+
+
+def open_envelope(topic: str, envelope: bytes, keys: dict[str, str],
+                  last_counter: int = -1) -> PayloadAuth:
+    """Authenticate and decrypt an envelope received on `topic`.
+
+    `keys` maps each accepted key_id to its shared secret. `last_counter` is
+    the last counter accepted on this topic. Raises Reject (Replay for an
+    authentic but old message).
+    """
+    if len(envelope) < _MIN_ENVELOPE:
+        raise Reject("envelope too short")
+    if envelope[0] != ENVELOPE_VERSION:
+        raise Reject(f"unsupported envelope version {envelope[0]}")
+    key_id_len = envelope[1]
+    header_len = 2 + key_id_len + 8
+    if key_id_len == 0 or len(envelope) < header_len + _NONCE_BYTES + _TAG_BYTES:
+        raise Reject("malformed envelope header")
+    try:
+        key_id = envelope[2:2 + key_id_len].decode()
+    except UnicodeDecodeError:
+        raise Reject("key_id is not valid UTF-8") from None
+    secret = keys.get(key_id)
+    if secret is None:
+        raise Reject(f"unknown key_id {key_id!r}")
+    header = bytes(envelope[:header_len])
+    counter = int.from_bytes(header[-8:], "big")
+    nonce = bytes(envelope[header_len:header_len + _NONCE_BYTES])
+    ciphertext = bytes(envelope[header_len + _NONCE_BYTES:])
+    decrypt = BACKENDS[BACKEND][1]
+    try:
+        plaintext = decrypt(derive_key(secret, key_id), nonce, ciphertext,
+                            _aad(topic, header))
+    except Exception:
+        raise Reject("authentication failed") from None
+    if counter <= last_counter:
+        raise Replay(counter, last_counter)
+    try:
+        message = json.loads(plaintext.decode(), parse_constant=_no_constants)
+    except (ValueError, UnicodeDecodeError, RecursionError):
+        raise Reject("payload is not valid JSON") from None
+    if not isinstance(message, dict):
+        raise Reject("payload is not a JSON object")
+    return PayloadAuth(message=message, counter=counter, key_id=key_id)

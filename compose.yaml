@@ -1,5 +1,11 @@
-# Lichtfabriek dev + console compose (SPEC §C: Docker for dev + console only;
-# the Pi runs systemd, not docker).
+# Lichtfabriek console (SPEC §C: Docker is for the console and for
+# development; the Pi runs kubusd under systemd, not Docker).
+#
+#   docker compose up -d --build              the console, http://localhost:5001
+#   docker compose --profile dev up --build   the same plus a local MQTT broker
+#
+# Put a reverse proxy with HTTPS in front of it for anything but local use,
+# then set COOKIE_SECURE=1 and TRUST_PROXY=1 in console/.env.
 services:
   console:
     build:
@@ -7,9 +13,23 @@ services:
       dockerfile: console/Dockerfile
     ports:
       - "5001:5001"
-    volumes:
-      # secrets come from env_file, never baked in (V9)
-      - ./data/console:/app/data
+    # all secrets come from here, nothing is baked into the image (V9)
     env_file:
       - console/.env
+    volumes:
+      - console-data:/app/data
     restart: unless-stopped
+
+  # A throwaway broker for development: no accounts, no TLS. With it, set
+  # MQTT_BROKER=broker in console/.env, and MQTT_BROKER=localhost for a
+  # kubusd simulator on the host (python -m kubusd sim --config .env).
+  broker:
+    profiles: ["dev"]
+    image: eclipse-mosquitto:2
+    command: ["mosquitto", "-c", "/mosquitto-no-auth.conf"]
+    ports:
+      - "127.0.0.1:1883:1883"
+    restart: unless-stopped
+
+volumes:
+  console-data:

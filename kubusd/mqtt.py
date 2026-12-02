@@ -1,189 +1,203 @@
-"""kubusd MQTT client.
+"""kubusd MQTT transport.
 
-Subscribes to lichtfabriek topics, authenticates every message (AEAD + replay
-counter, V2/V13), validates schema + safety caps (V14), applies patterns and
-sign control (V5/V18), audits. Never interrupts the current pattern on bad
-input; stays on last-good (V3).
+`MqttLink` keeps a connection to the broker alive on paho's network thread
+and hands every message on the Pi's topics to the controller. Best effort
+(V3): when the broker is unreachable the show simply goes on, and paho keeps
+retrying with a growing delay.
+
+The session is clean: what the Pi needs after a reconnect is the retained
+message per topic, which the broker sends on subscribe, not a backlog.
+
+`StatusReporter` publishes a sealed, retained heartbeat on `<prefix>/status`
+so the console can show what the Pi is really doing.
 """
 
 from __future__ import annotations
 
-import json
 import logging
 import threading
 import time
 
-from shared import crypto, schema
-from shared.schema import (
-    TOPIC_PATTERN_SET,
-    TOPIC_SIGN_SCHEDULE,
-    TOPIC_SIGN_SET,
-)
+from shared import crypto
+from shared.mqttutil import disconnect_reason, new_client, succeeded
 
 log = logging.getLogger("kubusd.mqtt")
 
-# rate limit for audit writes on rejected/invalid messages (V16, review
-# 2026-11-26): every forged message used to cost an fsync'd SQLite insert —
-# a public-broker flood could wear the SD card and stall rendering.
-AUDIT_LIMIT_PER_MIN = 30
 
-
-class _AuditThrottle:
-    """Tiny token bucket: allow the first N audit rows per minute, then just
-    log (the ring buffer only needs a sample of a flood, not all of it)."""
-
-    def __init__(self, limit: int = AUDIT_LIMIT_PER_MIN):
-        self._limit = limit
-        self._window_start = 0.0
-        self._count = 0
-
-    def allow(self, now: float) -> bool:
-        if now - self._window_start >= 60.0:
-            self._window_start = now
-            self._count = 0
-        self._count += 1
-        return self._count <= self._limit
-
-
-# clock sanity floor (V18): before this the Pi clock is obviously unsynced
-CLOCK_FLOOR = 1767225600  # 2026-01-01 UTC
-
-
-class MQTTClient:
-    def __init__(self, cfg, db, engine, output, on_status=None):
+class MqttLink:
+    def __init__(self, cfg, on_message, client_factory=new_client):
         self.cfg = cfg
-        self.db = db
-        self.engine = engine
-        self.output = output
-        self.on_status = on_status or (lambda msg: None)
-        self.client = None
-        self._counters: dict[str, int] = {}  # V13, per topic (review 2026-11-26)
-        self._thread = None
-        self._running = False
-        self._lock = threading.Lock()
-        self._audit = _AuditThrottle()
-        self._load_counters()
+        self.connected = False
+        self.on_connected = None  # called after each successful (re)connect
+        self._on_message = on_message
+        self._client_factory = client_factory
+        self._client = None
+        self._last_fail_log = float("-inf")
 
-    def _load_counters(self) -> None:
-        for topic in schema.ALL_TOPICS:
-            n = self.db.get_counter(topic)
-            self._counters[topic] = n if n is not None else -1
-
-    def _save_counter(self, topic: str, n: int) -> None:
-        self.db.set_counter(topic, n)
-
-    def connect(self) -> None:
-        import paho.mqtt.client as mqtt
-
-        c = mqtt.Client(
-            client_id="kubusd",
-            clean_session=False,  # persistent session (V15)
-        )
+    def start(self) -> None:
+        client = self._client_factory(self.cfg.client_id, clean_session=True)
         if self.cfg.mqtt_username:
-            c.username_pw_set(self.cfg.mqtt_username, self.cfg.mqtt_password)
-        c.on_connect = self._on_connect
-        c.on_message = self._on_message
-        c.on_disconnect = self._on_disconnect
-        self.client = c
-        self._running = True
-        self._thread = threading.Thread(target=self._run_loop, daemon=True)
-        self._thread.start()
+            client.username_pw_set(self.cfg.mqtt_username, self.cfg.mqtt_password)
+        client.on_connect = self._handle_connect
+        client.on_disconnect = self._handle_disconnect
+        client.on_connect_fail = self._handle_connect_fail
+        client.on_message = self._handle_message
+        client.reconnect_delay_set(min_delay=1, max_delay=60)
+        self._client = client
+        client.connect_async(self.cfg.mqtt_broker, self.cfg.mqtt_port, keepalive=60)
+        client.loop_start()
+        log.info("connecting to %s:%s as %s", self.cfg.mqtt_broker,
+                 self.cfg.mqtt_port, self.cfg.client_id)
 
-    def _run_loop(self) -> None:
-        """Reconnect loop (V17): keep trying to reach the broker, best-effort."""
-        while self._running:
-            try:
-                self.client.connect(self.cfg.mqtt_broker, self.cfg.mqtt_port,
-                                    keepalive=30)
-                self.client.loop_forever()
-            except Exception as e:  # broker down / offline (V3)
-                log.warning("MQTT not reachable (%s); retrying in 10s", e)
-            time.sleep(10)
+    # paho callbacks: an exception here would end paho's network thread
 
-    def _on_connect(self, client, userdata, flags, rc) -> None:
-        log.info("MQTT connected rc=%s", rc)
-        for topic in schema.ALL_TOPICS:
-            client.subscribe(topic, qos=1)  # QoS1 + retained (V15)
-        log.info("subscribed to %s", sorted(schema.ALL_TOPICS))
-
-    def _on_disconnect(self, client, userdata, rc) -> None:
-        log.warning("MQTT disconnected rc=%s", rc)
-        self.on_status({"online": False})
-
-    def _on_message(self, client, userdata, message) -> None:
-        topic, payload = message.topic, message.payload
-        if len(payload) > schema.MAX_MESSAGE_BYTES:
-            self._audit_row(topic, "drop", "message too large")
-            return
-        last = self._counters.get(topic, -1)
-        # retained messages were queued while we were offline: their timestamp
-        # is stale by design, so the per-topic counter orders them instead
-        # (review 2026-11-26). Same for an obviously unsynced clock (V18).
-        check_ts = not message.retain and time.time() > CLOCK_FLOOR
+    def _handle_connect(self, client, userdata, flags, reason, *_):
         try:
-            auth = crypto.open_envelope(
-                topic, payload, self.cfg.payload_key,
-                last_counter=last, check_timestamp=check_ts,
-            )
-            msg, counter = auth.message, auth.counter
-        except crypto.Reject as e:
-            # drop + rate-limited audit; never interrupt pattern (V2/V16)
-            self._audit_row(topic, "reject", str(e))
-            log.warning("rejected %s: %s", topic, e)
-            return
+            if not succeeded(reason):
+                log.warning("broker refused the connection: %s", reason)
+                return
+            for topic in self.cfg.topics.inbound:
+                client.subscribe(topic, qos=1)
+            self.connected = True
+            log.info("connected; subscribed to %s/#", self.cfg.mqtt_topic_prefix)
+            if self.on_connected is not None:
+                self.on_connected()
+        except Exception:  # noqa: BLE001
+            log.exception("error in the connect handler")
+
+    def _handle_disconnect(self, client, userdata, *args):
+        self.connected = False
         try:
-            schema.validate_for_topic(topic, msg)
-        except ValueError as e:
-            self._audit_row(topic, "invalid", str(e))
-            log.warning("invalid %s: %s", topic, e)
-            return
-        with self._lock:
-            self._counters[topic] = counter
-            self._save_counter(topic, counter)
-            self.db.audit(topic, "apply", f"{msg.get('pattern_id', '')}")
-            self._apply(topic, msg)
-        self.on_status({"online": True, "last_topic": topic})
+            reason = disconnect_reason(args)
+            if not succeeded(reason):
+                log.warning("connection to the broker lost: %s", reason)
+        except Exception:  # noqa: BLE001
+            log.exception("error in the disconnect handler")
 
-    def _audit_row(self, topic: str, kind: str, detail: str) -> None:
-        """Audit a rejected/dropped message, rate-limited (V16)."""
-        if self._audit.allow(time.time()):
-            self.db.audit(topic, kind, detail)
-        else:
-            log.debug("audit throttled: %s %s", kind, detail)
+    def _handle_connect_fail(self, client, userdata, *_):
+        now = time.monotonic()
+        if now - self._last_fail_log >= 300:
+            self._last_fail_log = now
+            log.warning("broker %s:%s is not reachable; still trying",
+                        self.cfg.mqtt_broker, self.cfg.mqtt_port)
 
-    def _apply(self, topic: str, msg: dict) -> None:
-        if topic == TOPIC_PATTERN_SET:
-            self._apply_pattern(msg)
-        elif topic == TOPIC_SIGN_SET:
-            self._apply_sign_set(msg)
-        elif topic == TOPIC_SIGN_SCHEDULE:
-            self._apply_sign_schedule(msg)
+    def _handle_message(self, client, userdata, message):
+        try:
+            self._on_message(message.topic, bytes(message.payload),
+                             bool(message.retain))
+        except Exception:  # noqa: BLE001
+            log.exception("error in the message handler")
 
-    def _apply_pattern(self, msg: dict) -> None:
-        from shared.schema import normalize_pattern
-
-        normalized = normalize_pattern(msg)
-        ttl = msg.get("params", {}).get("ttl")
-        self.db.set_active_pattern(msg, ttl=ttl)
-        self.engine.set_pattern(normalized["steps"])
-        log.info("pattern %s -> %d steps",
-                 msg["pattern_id"], len(normalized["steps"]))
-
-    def _apply_sign_set(self, msg: dict) -> None:
-        self.db.set_sign_state("sign_override", "1" if msg["on"] else "0")
-        self.db.set_sign_state("sign_override_ts", str(time.time()))
-        log.info("sign override -> %s", "on" if msg["on"] else "off")
-
-    def _apply_sign_schedule(self, msg: dict) -> None:
-        self.db.set_sign_state("sign_schedule", json.dumps(msg["schedule"]))
-        log.info("sign schedule -> %s", msg["schedule"])
+    def publish(self, topic: str, payload: bytes, retain: bool = False,
+                qos: int = 0) -> bool:
+        """Send if connected. Nothing is queued for later."""
+        if self._client is None or not self.connected:
+            return False
+        try:
+            self._client.publish(topic, payload, qos=qos, retain=retain)
+            return True
+        except Exception as e:  # noqa: BLE001
+            log.warning("publish to %s failed: %s", topic, e)
+            return False
 
     def stop(self) -> None:
-        self._running = False
-        if self.client:
+        if self._client is None:
+            return
+        for step in (self._client.disconnect, self._client.loop_stop):
             try:
-                self.client.disconnect()
-            except Exception:
+                step()
+            except Exception:  # noqa: BLE001
                 pass
-        if self._thread:
-            self._thread.join(timeout=2)
+        self.connected = False
+
+
+class StatusReporter(threading.Thread):
+    """Publishes the status every `interval` seconds, and shortly after
+    `request()` (a pattern was applied, a message was refused, the broker
+    reconnected), but never more often than MIN_GAP."""
+
+    MIN_GAP = 2.0
+    # The counter must keep rising across reboots, also while the clock is
+    # wrong. Rather than a database write per heartbeat, a block of counters
+    # (six hours of clock) is reserved ahead and the reservation is all that
+    # is stored.
+    RESERVE = 6 * 3600 * crypto.TICKS_PER_SECOND
+
+    def __init__(self, link: MqttLink, controller, output, db, interval: int):
+        super().__init__(name="status", daemon=True)
+        self._link = link
+        self._controller = controller
+        self._output = output
+        self._db = db
+        self._interval = interval
+        self._wake = threading.Event()
+        self._stopping = threading.Event()
+        try:
+            self._last = int(db.kv_get("status_counter") or -1)
+        except Exception:  # noqa: BLE001
+            self._last = -1
+        self._reserved = self._last
+
+    def request(self) -> None:
+        self._wake.set()
+
+    def stop(self) -> None:
+        self._stopping.set()
+        self._wake.set()
+
+    def run(self) -> None:
+        if self._interval <= 0:
+            return
+        last = float("-inf")
+        while not self._stopping.is_set():
+            self._wake.wait(self._interval)
+            # a request right after a publish waits out the gap; one that
+            # comes later (the usual case) goes out at once
+            gap = self.MIN_GAP - (time.monotonic() - last)
+            if gap > 0 and self._stopping.wait(gap):
+                break
+            if self._stopping.is_set():
+                break
+            self._wake.clear()
+            try:
+                self.publish()
+            except Exception:  # noqa: BLE001
+                log.exception("status publish failed")
+            last = time.monotonic()
+
+    def snapshot(self) -> dict:
+        status = self._controller.status()
+        output = self._output
+        status["every"] = self._interval  # lets the console tell late from offline
+        status["output"] = {
+            "driver": output.driver.name,
+            "ok": bool(output.ok),
+            "errors": output.errors,
+            "holds": output.guard.holds if output.guard is not None else 0,
+        }
+        return status
+
+    def _next_counter(self) -> int:
+        counter = crypto.next_counter(self._last)
+        if counter >= self._reserved:
+            self._reserved = counter + self.RESERVE
+            try:
+                self._db.kv_set("status_counter", str(self._reserved))
+            except Exception as e:  # noqa: BLE001
+                log.debug("cannot store the status counter: %s", e)
+        self._last = counter
+        return counter
+
+    def publish(self, stopping: bool = False) -> bool:
+        """Publish the status now. `stopping` marks the last one of a clean
+        shutdown, so the console need not wait to call the Pi offline."""
+        if not self._link.connected:
+            return False
+        cfg = self._controller.cfg
+        topic = cfg.topics.status
+        status = self.snapshot()
+        if stopping:
+            status["stopping"] = True
+        envelope = crypto.seal(topic, status, cfg.payload_key, cfg.key_id,
+                               self._next_counter())
+        return self._link.publish(topic, envelope, retain=True, qos=0)

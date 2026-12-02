@@ -1,282 +1,285 @@
-"""console database: users, patterns (with IP audit), live state (V6, V7, V19)."""
+"""console database: accounts, patterns with their audit data, audit log.
+
+Everything about people lives here and only here (V6, V19): creator, posting
+IP and titles never go into an MQTT payload.
+
+One SQLite connection shared by the request threads, guarded by a lock;
+every change is one transaction.
+"""
 
 from __future__ import annotations
 
-import hashlib
-import secrets
+import json
 import sqlite3
 import threading
 import time
+from contextlib import contextmanager
 from pathlib import Path
 
+from console import passwords
+from shared import crypto
 
-def hash_password(password: str, salt: str | None = None) -> tuple[str, str]:
-    """pbkdf2 password hash. Returns (salt, hash)."""
-    salt = salt or secrets.token_hex(16)
-    h = hashlib.pbkdf2_hmac(
-        "sha256", password.encode(), bytes.fromhex(salt), 100_000
-    ).hex()
-    return salt, h
+AUDIT_KEEP = 5000  # audit rows kept; older ones are dropped
+
+_SCHEMA = (
+    """CREATE TABLE IF NOT EXISTS users (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        username TEXT UNIQUE NOT NULL,
+        salt TEXT NOT NULL DEFAULT '',
+        hash TEXT NOT NULL,
+        is_admin INTEGER NOT NULL DEFAULT 0,
+        must_change_password INTEGER NOT NULL DEFAULT 0,
+        banned INTEGER NOT NULL DEFAULT 0,
+        session_version INTEGER NOT NULL DEFAULT 0,
+        created_ts REAL NOT NULL
+    )""",
+    """CREATE TABLE IF NOT EXISTS patterns (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        pattern_id TEXT UNIQUE NOT NULL,
+        pattern_hash TEXT NOT NULL DEFAULT '',
+        title TEXT NOT NULL,
+        description TEXT NOT NULL DEFAULT '',
+        creator TEXT NOT NULL,
+        created_ts REAL NOT NULL,
+        posting_ip TEXT NOT NULL,
+        steps TEXT NOT NULL,
+        active INTEGER NOT NULL DEFAULT 0
+    )""",
+    """CREATE TABLE IF NOT EXISTS audit (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        ts REAL NOT NULL,
+        actor TEXT NOT NULL,
+        action TEXT NOT NULL,
+        detail TEXT NOT NULL,
+        ip TEXT NOT NULL DEFAULT ''
+    )""",
+    """CREATE TABLE IF NOT EXISTS kv (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL
+    )""",
+)
 
 
 class ConsoleDB:
-    def __init__(self, path: str):
-        self.path = Path(path)
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        # Flask serves requests from worker threads; sqlite3 needs either
-        # per-thread connections or check_same_thread=False + a lock.
-        self._lock = threading.Lock()
-        self.conn = sqlite3.connect(str(self.path), check_same_thread=False)
+    def __init__(self, path: str, iterations: int = passwords.ITERATIONS):
+        self.path = path
+        self._iterations = iterations
+        self._lock = threading.RLock()
+        self._depth = 0
+        if path != ":memory:":
+            Path(path).parent.mkdir(parents=True, exist_ok=True)
+        self.conn = sqlite3.connect(path, check_same_thread=False,
+                                    isolation_level=None)
         self.conn.row_factory = sqlite3.Row
-        self.conn.execute("PRAGMA journal_mode=WAL")
-        self._create_tables()
+        self.conn.execute("PRAGMA busy_timeout=5000")
+        if path != ":memory:":
+            self.conn.execute("PRAGMA journal_mode=WAL")
+        self._migrate()
+        # verified against for unknown usernames, so that a login attempt
+        # takes the same time whether or not the account exists
+        self._dummy_hash = passwords.hash_password("-", iterations)
 
-    def _execute(self, sql, params=()):
+    @contextmanager
+    def transaction(self):
+        """Group changes into one commit; re-entrant."""
         with self._lock:
-            cur = self.conn.execute(sql, params)
-            self.conn.commit()
-            return cur
-
-    def _create_tables(self) -> None:
-        self.conn.executescript(
-            """
-            CREATE TABLE IF NOT EXISTS users (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                username TEXT UNIQUE NOT NULL,
-                salt TEXT NOT NULL,
-                hash TEXT NOT NULL,
-                is_admin INTEGER NOT NULL DEFAULT 0,
-                must_change_password INTEGER NOT NULL DEFAULT 0,
-                banned INTEGER NOT NULL DEFAULT 0,
-                created_ts REAL NOT NULL
-            );
-            CREATE TABLE IF NOT EXISTS patterns (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                pattern_id TEXT UNIQUE NOT NULL,
-                pattern_hash TEXT NOT NULL DEFAULT '',
-                title TEXT NOT NULL,
-                description TEXT NOT NULL DEFAULT '',
-                creator TEXT NOT NULL,
-                created_ts REAL NOT NULL,
-                posting_ip TEXT NOT NULL,
-                steps TEXT NOT NULL,
-                active INTEGER NOT NULL DEFAULT 0
-            );
-            CREATE TABLE IF NOT EXISTS audit (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                ts REAL NOT NULL,
-                actor TEXT NOT NULL,
-                action TEXT NOT NULL,
-                detail TEXT NOT NULL,
-                ip TEXT NOT NULL DEFAULT ''
-            );
-            CREATE TABLE IF NOT EXISTS kv (
-                key TEXT PRIMARY KEY,
-                value TEXT NOT NULL
-            );
-            """
-        )
-        # migrations (review 2026-11-26): older DBs lack pattern_hash; the
-        # alpha2 migration used to just ADD a steps column — but the leftover
-        # primitive/params NOT NULL columns then broke every new insert. Rebuild
-        # the table properly, converting legacy rows to canonical steps.
-        cols = {r[1] for r in self.conn.execute("PRAGMA table_info(patterns)")}
-        if cols and "steps" not in cols:
-            self._rebuild_patterns_table(cols)
-        elif cols and "pattern_hash" not in cols:
-            self.conn.execute(
-                "ALTER TABLE patterns ADD COLUMN pattern_hash TEXT NOT NULL DEFAULT ''")
-        self.conn.commit()
-
-    def _rebuild_patterns_table(self, cols: set) -> None:
-        """Recreate `patterns` with the current schema, converting legacy
-        primitive/params rows into canonical steps. Transactional."""
-        import json
-
-        legacy = "primitive" in cols
-        select_cols = ["pattern_id", "title", "description", "creator",
-                       "created_ts", "posting_ip", "active"]
-        if "pattern_hash" in cols:
-            select_cols.insert(1, "pattern_hash")
-        if legacy:
-            select_cols[6:6] = ["primitive", "params"]
-        rows = self.conn.execute(
-            f"SELECT {', '.join(select_cols)} FROM patterns").fetchall()
-        self.conn.execute("ALTER TABLE patterns RENAME TO patterns_legacy")
-        self.conn.executescript(
-            """
-            CREATE TABLE patterns (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                pattern_id TEXT UNIQUE NOT NULL,
-                pattern_hash TEXT NOT NULL DEFAULT '',
-                title TEXT NOT NULL,
-                description TEXT NOT NULL DEFAULT '',
-                creator TEXT NOT NULL,
-                created_ts REAL NOT NULL,
-                posting_ip TEXT NOT NULL,
-                steps TEXT NOT NULL,
-                active INTEGER NOT NULL DEFAULT 0
-            );
-            """
-        )
-        for row in rows:
-            d = dict(zip(select_cols, row))
-            if legacy:
-                # legacy single-primitive -> one all-cubes step (V22)
-                cube = {"primitive": d["primitive"],
-                        "params": json.loads(d.get("params") or "{}")}
-                steps = json.dumps([{"duration_s": 60.0,
-                                     "cubes": {"0": cube, "1": cube, "2": cube}}])
+            if self._depth:
+                self._depth += 1
+                try:
+                    yield
+                finally:
+                    self._depth -= 1
+                return
+            self.conn.execute("BEGIN IMMEDIATE")
+            self._depth = 1
+            try:
+                yield
+            except BaseException:
+                self._depth = 0
+                self.conn.execute("ROLLBACK")
+                raise
             else:
-                steps = "[]"
-            self.conn.execute(
-                "INSERT INTO patterns (pattern_id, pattern_hash, title, "
-                "description, creator, created_ts, posting_ip, steps, active) "
-                "VALUES (?,?,?,?,?,?,?,?,?)",
-                (d["pattern_id"], d.get("pattern_hash", ""), d["title"],
-                 d["description"], d["creator"], d["created_ts"],
-                 d["posting_ip"], steps, d["active"]),
-            )
-        self.conn.execute("DROP TABLE patterns_legacy")
-        self.conn.commit()
+                self._depth = 0
+                self.conn.execute("COMMIT")
 
-    # ---- users (V11: admin-created only) ----
+    def _columns(self, table: str) -> set[str]:
+        return {r[1] for r in self.conn.execute(f"PRAGMA table_info({table})")}
+
+    def _migrate(self) -> None:
+        """Create or upgrade the schema, all in one transaction."""
+        with self.transaction():
+            columns = self._columns("patterns")
+            legacy = []
+            if columns and "steps" not in columns:
+                # alpha1/alpha2 kept primitive/params per pattern
+                legacy = [dict(r) for r in self.conn.execute("SELECT * FROM patterns")]
+                self.conn.execute("DROP TABLE patterns")
+            for statement in _SCHEMA:
+                self.conn.execute(statement)
+            for row in legacy:
+                cube = {"primitive": row.get("primitive"),
+                        "params": _json(row.get("params"), {})}
+                steps = [{"duration_s": 60.0, "cubes": {"0": cube, "1": cube, "2": cube}}]
+                self.conn.execute(
+                    "INSERT INTO patterns (pattern_id, pattern_hash, title, "
+                    "description, creator, created_ts, posting_ip, steps, active) "
+                    "VALUES (?,?,?,?,?,?,?,?,?)",
+                    (row["pattern_id"], row.get("pattern_hash") or "", row["title"],
+                     row.get("description") or "", row["creator"], row["created_ts"],
+                     row["posting_ip"], json.dumps(steps), row.get("active") or 0))
+            if "pattern_hash" not in self._columns("patterns"):
+                self.conn.execute(
+                    "ALTER TABLE patterns ADD COLUMN pattern_hash TEXT NOT NULL DEFAULT ''")
+            if "session_version" not in self._columns("users"):
+                self.conn.execute(
+                    "ALTER TABLE users ADD COLUMN session_version INTEGER NOT NULL DEFAULT 0")
+
+    # ---- users (V11: created by an admin only) ----
 
     def create_user(self, username: str, password: str, is_admin: bool = False,
-                    must_change_password: bool = False) -> None:
-        salt, h = hash_password(password)
-        self._execute(
-            "INSERT INTO users (username, salt, hash, is_admin, "
-            "must_change_password, created_ts) VALUES (?,?,?,?,?,?)",
-            (username, salt, h, 1 if is_admin else 0,
-             1 if must_change_password else 0, time.time()),
-        )
+                    must_change_password: bool = True) -> None:
+        with self.transaction():
+            self.conn.execute(
+                "INSERT INTO users (username, salt, hash, is_admin, "
+                "must_change_password, created_ts) VALUES (?,'',?,?,?,?)",
+                (username, passwords.hash_password(password, self._iterations),
+                 int(is_admin), int(must_change_password), time.time()))
 
     def get_user(self, username: str):
         with self._lock:
             return self.conn.execute(
-                "SELECT * FROM users WHERE username=?", (username,)
-            ).fetchone()
+                "SELECT * FROM users WHERE username=?", (username,)).fetchone()
 
     def verify_password(self, username: str, password: str) -> bool:
-        u = self.get_user(username)
-        if not u:
+        user = self.get_user(username)
+        if user is None:
+            passwords.verify_password(password, self._dummy_hash)
             return False
-        salt, h = hash_password(password, u["salt"])
-        return secrets.compare_digest(h, u["hash"])
+        if not passwords.verify_password(password, user["hash"], user["salt"]):
+            return False
+        if passwords.needs_rehash(user["hash"], self._iterations):
+            with self.transaction():  # upgrade the stored hash, keep the session
+                self.conn.execute(
+                    "UPDATE users SET salt='', hash=? WHERE username=?",
+                    (passwords.hash_password(password, self._iterations), username))
+        return True
 
-    def set_password(self, username: str, password: str) -> None:
-        salt, h = hash_password(password)
-        self._execute(
-            "UPDATE users SET salt=?, hash=?, must_change_password=0 WHERE username=?",
-            (salt, h, username),
-        )
+    def set_password(self, username: str, password: str,
+                     must_change: bool = False) -> None:
+        """Set a new password. Every existing session of the user ends."""
+        with self.transaction():
+            self.conn.execute(
+                "UPDATE users SET salt='', hash=?, must_change_password=?, "
+                "session_version=session_version+1 WHERE username=?",
+                (passwords.hash_password(password, self._iterations),
+                 int(must_change), username))
+
+    def set_banned(self, username: str, banned: bool) -> None:
+        with self.transaction():
+            self.conn.execute(
+                "UPDATE users SET banned=?, session_version=session_version+1 "
+                "WHERE username=?", (int(banned), username))
 
     def list_users(self):
         with self._lock:
             return self.conn.execute(
-                "SELECT id, username, is_admin, banned, created_ts FROM users "
-                "ORDER BY created_ts"
-            ).fetchall()
-
-    def set_banned(self, username: str, banned: bool) -> None:
-        self._execute(
-            "UPDATE users SET banned=? WHERE username=?", (1 if banned else 0, username))
+                "SELECT username, is_admin, banned, must_change_password, created_ts "
+                "FROM users ORDER BY created_ts, id").fetchall()
 
     # ---- patterns (V6) ----
 
     def add_pattern(self, pattern_id: str, pattern_hash: str, title: str,
                     description: str, creator: str, posting_ip: str,
                     steps: list) -> None:
-        import json
+        with self.transaction():
+            self.conn.execute(
+                "INSERT INTO patterns (pattern_id, pattern_hash, title, description, "
+                "creator, created_ts, posting_ip, steps) VALUES (?,?,?,?,?,?,?,?)",
+                (pattern_id, pattern_hash, title, description, creator, time.time(),
+                 posting_ip, json.dumps(steps)))
 
-        self._execute(
-            "INSERT INTO patterns (pattern_id, pattern_hash, title, description, creator, "
-            "created_ts, posting_ip, steps) VALUES (?,?,?,?,?,?,?,?)",
-            (pattern_id, pattern_hash, title, description, creator, time.time(),
-             posting_ip, json.dumps(steps)),
-        )
+    @staticmethod
+    def _pattern(row) -> dict:
+        pattern = dict(row)
+        steps = _json(pattern.get("steps"), [])
+        pattern["steps"] = steps if isinstance(steps, list) else []
+        return pattern
 
-    def _pattern_row(self, r) -> dict:
-        import json
-
-        d = dict(r)
-        try:
-            d["steps"] = json.loads(d.get("steps") or "[]")
-        except (ValueError, TypeError):
-            d["steps"] = []
-        # legacy rows: no steps -> derive from old primitive/params if present
-        if not d["steps"] and d.get("primitive"):
-            cube = {"primitive": d["primitive"], "params": json.loads(d.get("params") or "{}")}
-            d["steps"] = [{"duration_s": 60.0,
-                           "cubes": {"0": cube, "1": cube, "2": cube}}]
-        return d
-
-    def list_patterns(self):
+    def list_patterns(self, creator: str | None = None) -> list[dict]:
         with self._lock:
-            rows = self.conn.execute(
-                "SELECT * FROM patterns ORDER BY created_ts DESC").fetchall()
-        return [self._pattern_row(r) for r in rows]
+            if creator is None:
+                rows = self.conn.execute(
+                    "SELECT * FROM patterns ORDER BY created_ts DESC, id DESC").fetchall()
+            else:
+                rows = self.conn.execute(
+                    "SELECT * FROM patterns WHERE creator=? "
+                    "ORDER BY created_ts DESC, id DESC", (creator,)).fetchall()
+        return [self._pattern(r) for r in rows]
 
-    def get_pattern(self, pattern_id: str):
+    def get_pattern(self, pattern_id: str) -> dict | None:
         with self._lock:
-            r = self.conn.execute(
+            row = self.conn.execute(
                 "SELECT * FROM patterns WHERE pattern_id=?", (pattern_id,)).fetchone()
-        if not r:
-            return None
-        return self._pattern_row(r)
+        return self._pattern(row) if row else None
+
+    def get_active(self) -> dict | None:
+        with self._lock:
+            row = self.conn.execute(
+                "SELECT * FROM patterns WHERE active=1").fetchone()
+        return self._pattern(row) if row else None
 
     def set_active(self, pattern_id: str) -> None:
-        self._execute("UPDATE patterns SET active=0")
-        self._execute(
-            "UPDATE patterns SET active=1 WHERE pattern_id=?", (pattern_id,))
-
-    def get_active(self):
-        with self._lock:
-            return self.conn.execute(
-                "SELECT * FROM patterns WHERE active=1").fetchone()
+        with self.transaction():
+            self.conn.execute("UPDATE patterns SET active=0 WHERE active=1")
+            self.conn.execute(
+                "UPDATE patterns SET active=1 WHERE pattern_id=?", (pattern_id,))
 
     def clear_active(self) -> None:
-        self._execute("UPDATE patterns SET active=0")
+        with self.transaction():
+            self.conn.execute("UPDATE patterns SET active=0 WHERE active=1")
+
+    def delete_pattern(self, pattern_id: str) -> bool:
+        with self.transaction():
+            return self.conn.execute(
+                "DELETE FROM patterns WHERE pattern_id=?", (pattern_id,)).rowcount > 0
 
     # ---- audit (V7) ----
 
-    def audit(self, actor: str, action: str, detail: str, ip: str = "") -> None:
-        self._execute(
-            "INSERT INTO audit (ts, actor, action, detail, ip) VALUES (?,?,?,?,?)",
-            (time.time(), actor, action, detail, ip),
-        )
+    def audit(self, actor: str, action: str, detail: str = "", ip: str = "") -> None:
+        with self.transaction():
+            self.conn.execute(
+                "INSERT INTO audit (ts, actor, action, detail, ip) VALUES (?,?,?,?,?)",
+                (time.time(), actor[:64], action, detail[:500], ip[:64]))
+            self.conn.execute(
+                "DELETE FROM audit WHERE id <= (SELECT MAX(id) FROM audit) - ?",
+                (AUDIT_KEEP,))
 
-    def list_audit(self, limit: int = 100):
+    def list_audit(self, limit: int = 200):
         with self._lock:
             return self.conn.execute(
                 "SELECT * FROM audit ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
 
-    # ---- rate limiting (V7) ----
+    # ---- publish counter (V13) ----
 
-    def rate_limit_hits(self, ip: str, minute: int) -> int:
-        with self._lock:
-            row = self.conn.execute(
-                "SELECT COUNT(*) AS c FROM audit WHERE ip=? AND action IN "
-                "('publish','activate','revoke','login') AND ts > ?",
-                (ip, minute),
-            ).fetchone()
-        return row["c"]
-
-    # ---- publish counter (V13: monotonic across restarts) ----
-
-    def get_counter(self) -> int | None:
-        with self._lock:
+    def next_counter(self) -> int:
+        """Take the next message counter: the clock in microseconds, and
+        always above the last one, across restarts."""
+        with self.transaction():
             row = self.conn.execute(
                 "SELECT value FROM kv WHERE key='publish_counter'").fetchone()
-        return int(row["value"]) if row else None
-
-    def set_counter(self, n: int) -> None:
-        self._execute(
-            "INSERT INTO kv (key, value) VALUES ('publish_counter', ?) "
-            "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-            (str(n),),
-        )
+            counter = crypto.next_counter(int(row[0]) if row else None)
+            self.conn.execute(
+                "INSERT INTO kv (key, value) VALUES ('publish_counter', ?) "
+                "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (str(counter),))
+            return counter
 
     def close(self) -> None:
-        self.conn.close()
+        with self._lock:
+            self.conn.close()
+
+
+def _json(text, default):
+    try:
+        return json.loads(text) if text else default
+    except (ValueError, TypeError):
+        return default

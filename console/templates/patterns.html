@@ -1,36 +1,53 @@
 {% extends "base.html" %}
 {% block title %}{{ t('Patterns') }} — Lichtfabriek{% endblock %}
 {% block content %}
+{% include "_pi_status.html" %}
 <div class="panel">
-  <div style="display:flex;align-items:center;justify-content:space-between;">
+  <div class="panel-head">
     <h1>{{ t('Patterns') }}</h1>
-    <a class="btn" href="{{ url_for('new_pattern') }}">{{ t('+ New pattern') }}</a>
+    <span class="spacer"></span>
+    {% if mine %}
+    <a href="{{ url_for('ui.patterns') }}">{{ t('All patterns') }}</a>
+    {% else %}
+    <a href="{{ url_for('ui.patterns', mine=1) }}">{{ t('My patterns') }}</a>
+    {% endif %}
+    <a class="btn" href="{{ url_for('ui.new_pattern') }}">{{ t('+ New pattern') }}</a>
   </div>
   {% if patterns %}
   <table>
     <tr><th>{{ t('Title') }}</th><th>{{ t('Steps') }}</th><th>{{ t('Creator') }}</th><th>{{ t('Created') }}</th><th>{{ t('Status') }}</th><th></th></tr>
     {% for p in patterns %}
     <tr>
-      <td>{{ p.title }}</td>
-      <td>{{ p.steps | length }}{% if p.steps | length == 1 %} ({{ p.steps[0]['cubes'].get('0', {}).get('primitive', '—') if p.steps[0]['cubes'].get('0') else '—' }}){% endif %}</td>
+      <td>{{ p.title }}{% if p.description %}<div class="muted">{{ p.description }}</div>{% endif %}</td>
+      <td>{{ p.steps | length }}</td>
       <td>{{ p.creator }}</td>
-      <td class="muted">{{ p.created_ts | int | ctime }}</td>
+      <td class="muted">{{ p.created_ts | ctime }}</td>
       <td>{% if p.active %}<strong>{{ t('active') }}</strong>{% else %}—{% endif %}</td>
-      <td>
-        <form method="post" action="{{ url_for('activate', pattern_id=p.pattern_id) }}" style="display:inline">
-          <input type="hidden" name="_csrf" value="{{ session.get('csrf','') }}">
-          <button type="submit" {% if p.active %}disabled{% endif %}>{{ t('Activate') }}</button>
+      <td><div class="actions">
+        <form method="post" action="{{ url_for('ui.activate', pattern_id=p.pattern_id) }}">
+          <input type="hidden" name="_csrf" value="{{ csrf_token() }}">
+          <button type="submit">{{ t('Activate') }}</button>
         </form>
-      </td>
+        <a class="btn secondary" href="{{ url_for('ui.new_pattern', from=p.pattern_id) }}">{{ t('Use as template') }}</a>
+        {% if not p.active and (g.user.is_admin or p.creator == g.user.username) %}
+        <form method="post" action="{{ url_for('ui.delete_pattern', pattern_id=p.pattern_id) }}">
+          <input type="hidden" name="_csrf" value="{{ csrf_token() }}">
+          <button type="submit" class="secondary">{{ t('Delete') }}</button>
+        </form>
+        {% endif %}
+      </div></td>
     </tr>
     {% endfor %}
   </table>
   {% else %}
   <p class="muted">{{ t('No patterns yet — create one.') }}</p>
   {% endif %}
-  <form method="post" action="{{ url_for('revoke') }}" style="margin-top:16px">
-    <input type="hidden" name="_csrf" value="{{ session.get('csrf','') }}">
-    <button type="submit" class="secondary">{{ t('Revoke all (default show)') }}</button>
+  <form method="post" action="{{ url_for('ui.revoke') }}" class="below">
+    <input type="hidden" name="_csrf" value="{{ csrf_token() }}">
+    <button type="submit" class="secondary">{{ t('Revoke (back to the default show)') }}</button>
   </form>
 </div>
+{% endblock %}
+{% block scripts %}
+<script src="{{ url_for('static', filename='status.js') }}"></script>
 {% endblock %}

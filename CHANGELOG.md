@@ -1,7 +1,119 @@
 # Changelog
 
 All notable changes to Lichtfabriek. Format: reverse chronological.
-Versions follow `RELEASING.md` (v26.11_0.0-alphaN → … → v26.11_0.0).
+Versions follow `RELEASING.md` (v26.11_0.0-alphaN → betaN → rcN → v26.11_0.0).
+
+## v26.11_0.0-beta1 — 2026-12-02
+
+Fixes for the full review of 2026-12-02 (bug list: SPEC.md §B). Until now no
+release could actually be installed and run on a Pi; this one is the first
+that can.
+
+A beta: feature-complete and verified in CI (the tests, an install under a
+real systemd, the console image), but not yet run on a Pi with the cubes and
+the sign attached. That field test is what stands between this and a release
+candidate.
+
+**Upgrade the console and the Pi together.** The message envelope changed
+(v2), so an older console and a newer kubusd, or the other way round, do not
+understand each other.
+
+### Changed behaviour
+
+- **Speed is capped at 3 everywhere** (it was 20 on the server, 3 on the
+  slider), and the base pace of the flashing primitives and of fade is
+  retuned so that the top of the slider is the fastest safe speed: strobe,
+  chase, knight, police and pulse run a 1.2 s cycle at speed 1 (0.4 s at
+  speed 3), fade takes 0.6 s per color, random and sparkle 0.6 s per slot. No
+  primitive makes more than 2.5 flashes per second any more.
+- **fire** is a smooth candle flicker instead of rapid jumps;
+  **random** jumps between fully saturated colors; **pulse** breathes up from
+  dark and changes color in the dark; **chase** is lit a third of its cycle,
+  so three cubes at offset 0 / 0.33 / 0.66 light up one at a time.
+- **Animations no longer restart at step boundaries.** A cube keeps its
+  animation running for as long as its primitive and settings stay the same,
+  across steps and across the loop: a one-step rainbow no longer snaps back
+  every loop. A cube that changes starts its new primitive from the
+  beginning.
+- **LED brightness is gamma-corrected** (`LED_GAMMA`, default 2.2): colors on
+  the cubes now look like the preview. Set 1.0 for the old linear output.
+- **Revoke returns to the default show** at once and for good, also after a
+  reboot. It used to turn the cubes dark until the next reboot.
+- **The sign runs 24/7 unless a schedule is set** (the code defaulted to
+  18:00-23:00). A manual override is no longer retained on the broker and its
+  hour counts from when it was sent.
+- Seeded primitives (random, fire, sparkle, holiday) draw from a hash instead
+  of an LCG: existing seeds give different, and now properly random, results.
+- Patterns stored in the console with a speed above 3 can no longer be
+  activated; open them with "Use as template" and publish them again.
+- Default GPIO pins changed to ones that are low at power-up: 17, 27, 22, 23,
+  24, 25, 16, 20, 21 (PWM) and 12, 13, 18, 19, 26 (sign). Set `PWM_PINS` and
+  `SIGN_PINS` to keep an existing wiring.
+
+### Added
+
+- **Pi status in the console**: kubusd reports what it shows, the sign state,
+  the LED driver's health and the last message it refused; the console shows
+  whether the Pi is online and whether it followed the last publish.
+- **PCA9685 output driver** (`OUTPUT_DRIVER=pca9685`) next to pigpio, and
+  `PWM_ACTIVE_LOW` / `SIGN_ACTIVE_LOW` for inverting driver stages.
+- **Flash guard**: a last-line limiter on the Pi's output (and in the
+  preview) that holds any pattern to three flashes per second.
+- Configurable topic prefix (`MQTT_TOPIC_PREFIX`) and per-installation client
+  ids, for sharing a public broker.
+- Console: delete a pattern, "Use as template", "My patterns", reset a
+  user's password, a Pi status strip, `/healthz`.
+- `kubusd keygen`, `kubusd reset-counters`; `kubusd smoke` uses the
+  configured driver.
+- `deploy/build-release.sh`, CI on every push, and a workflow that publishes
+  the release files when a version tag is pushed.
+
+### Fixed
+
+- **kubusd never came up under systemd**: the unit is `Type=notify` but
+  `READY=1` was never sent, so systemd killed it at the start timeout, over
+  and over. It now reports ready after the first frame and feeds the watchdog
+  a few times per timeout instead of on every frame.
+- **The installer could not install a release**: the tarball's top directory
+  was not stripped, and `pigpio` for Python was not installed. The installer
+  is rewritten: dependencies from apt (nothing compiled on the Pi), releases
+  side by side with `current` / `previous` links, configuration and state
+  outside the releases, automatic back-out of a release that does not start,
+  `--rollback`, install from a local file.
+- **A console with a new database was refused by the Pi forever** (its
+  counter restarted at 1) while reporting "published". Counters now follow
+  the clock, in microseconds, so not even a burst of messages can leave a
+  restarted console below what it sent before.
+- The envelope's timestamp could be rewritten by anyone; the envelope now
+  authenticates every header field and the timestamp window is gone (the Pi
+  has no clock to check it against).
+- A publish while the broker was unreachable was reported as failed and then
+  delivered anyway at the next reconnect.
+- kubusd crashed at startup on a stored pattern that newer rules refuse, on a
+  `SIGN_SCHEDULE` of the wrong shape, and could lose its render loop to a
+  pattern arriving mid-frame or to a message with absurd numbers.
+- After a pigpiod restart the LEDs stayed dead until kubusd was restarted.
+- SQLite was used from the render loop and from two threads without a lock; a
+  corrupt database was moved aside without its WAL; a database that could
+  not be opened kept kubusd from starting.
+- Preview and Pi disagreed at high speed (two copies of the constants). Both
+  now read one table and are compared over the whole range.
+- Console: sessions of deleted or banned users stayed valid; logout was a
+  GET; accounts created by an admin kept the admin's password; the only
+  admin could ban itself; an invalid pattern threw away the editor's content;
+  activate did not check stored patterns; messages were not translated.
+- The console image could contain `console/.env` and ran the development
+  server as root.
+- A weak `PAYLOAD_KEY` was accepted.
+
+### Corrections to the alpha4 notes
+
+Some things listed under alpha4 did not hold: the watchdog change left the
+service unable to start; "pigpio auto-reconnect" could not notice a dead
+daemon; the preview and the Pi differed towards the top of the speed slider
+for seven primitives; flash messages and eight editor strings were not
+translated; the database migrations were not
+transactional. All are fixed here.
 
 ## v26.11_0.0-alpha4 — 2026-11-27
 

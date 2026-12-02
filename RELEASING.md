@@ -51,25 +51,54 @@ feature/*  ──>  devel  ──no-ff──>  master  ──tag──>  release
   there (each is merged `devel` → `master` with `--no-ff`).
 - Never move or delete a tag.
 
+CI (`.github/workflows/ci.yml`) runs on every push to `devel`, `master` and
+`feature/*`: the tests on Python 3.11, 3.12 and 3.13 (and with paho-mqtt 1.6,
+as Bookworm ships it), shellcheck on the deploy scripts, a real install under
+systemd, and a build of the console image.
+
 ## Release procedure (per pre-release or final)
 
 1. On `devel`: set the version (`VERSION` file — e.g. `v26.11_0.0-alpha1`),
-   update `CHANGELOG.md`, commit.
-2. Run tests: `.venv/bin/python -m pytest tests/` — all green.
+   move the "Unreleased" notes in `CHANGELOG.md` under that version, commit.
+2. Run tests: `.venv/bin/python -m pytest` — all green. CI green on `devel`.
 3. Merge `devel` → `master` with `--no-ff`, then tag (pre-release OR final):
    ```bash
    git checkout master && git merge --no-ff devel
    git tag -a v26.11_0.0-alpha1 -m "alpha 1"   # or v26.11_0.0 for the final
    ```
+   The tag name must equal the `VERSION` file; the release build refuses
+   anything else.
 4. Push master + the tag.
-5. Create the release on GitHub (`https://github.com/stevanov/lichtfabriek`):
-   attach the artifacts `install.sh` expects (exact names):
-   `lichtfabriek-<tag>.tar.gz` + `lichtfabriek-<tag>.sha256` (a `sha256sum`
-   over the tarball).
+5. The release on GitHub is made by `.github/workflows/release.yml` when the
+   tag arrives: it runs the tests, builds the release files and publishes
+   them (marked pre-release for alpha/beta/rc), with that version's section
+   of `CHANGELOG.md` as the release notes. `deploy/install.sh` on the Pi
+   downloads exactly these, by name:
+
+   - `lichtfabriek-<tag>.tar.gz` — `kubusd/`, `shared/`, `deploy/` and what
+     else the Pi needs; not the console, not the tests
+   - `lichtfabriek-<tag>.sha256` — its checksum
+
+   If that run fails, fix the cause and run the workflow again for the same
+   tag ("Run workflow" on the Actions page, with the tag as input): the tag
+   itself is never moved. To do it by hand instead:
+   `deploy/build-release.sh <tag>` writes the files to `dist/`; attach the
+   tarball, the checksum and `deploy/install.sh` to a release for that tag
+   (`https://github.com/stevanov/lichtfabriek`).
 6. Announce in the makerspace channel.
+
+The console is deployed from the repo with Docker (`docker compose up -d
+--build` on the server, at the released tag); it has no release file.
+
+A release that changes the message format (the envelope version, a new
+message kind) needs the console and the Pi upgraded together: say so in the
+changelog.
 
 ## Rollback
 
-Keep the previous release tarball on GitHub. On the Pi, re-run the installer
-with the previous tag: `KUBUSD_VERSION=<previous-tag> ./deploy/install.sh`.
-The install script keeps one previous copy of the app dir for instant rollback.
+On the Pi, the installer keeps the previous release next to the current one:
+`sudo bash install.sh --rollback` switches back to it, and a new release that
+does not start is backed out automatically. An older release than that:
+re-run the installer with its tag, `sudo KUBUSD_VERSION=<older tag> bash
+install.sh`. Configuration (`kubusd.env`) and state (`data/`) are kept in all
+cases.

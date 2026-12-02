@@ -2,6 +2,7 @@
 {% block title %}{{ t('Admin') }} — Lichtfabriek{% endblock %}
 {% block content %}
 <h1>{{ t('Admin') }}</h1>
+{% include "_pi_status.html" %}
 
 <div class="panel">
   <h2>{{ t('Users') }}</h2>
@@ -9,69 +10,64 @@
     <tr><th>{{ t('Username') }}</th><th>{{ t('Admin') }}</th><th>{{ t('Banned') }}</th><th>{{ t('Actions') }}</th></tr>
     {% for u in users %}
     <tr>
-      <td>{{ u.username }}</td>
+      <td>{{ u.username }}{% if u.must_change_password %} <span class="muted">({{ t('must choose a password') }})</span>{% endif %}</td>
       <td>{% if u.is_admin %}{{ t('yes') }}{% else %}{{ t('no') }}{% endif %}</td>
       <td>{% if u.banned %}{{ t('yes') }}{% else %}{{ t('no') }}{% endif %}</td>
-      <td>
-        {% if u.username != 'admin' %}
-          {% if u.banned %}
-          <form method="post" action="{{ url_for('admin_users') }}" style="display:inline">
-            <input type="hidden" name="_csrf" value="{{ session.get('csrf','') }}">
-            <input type="hidden" name="action" value="unban">
-            <input type="hidden" name="username" value="{{ u.username }}">
-            <button type="submit" class="secondary">{{ t('Unban') }}</button>
-          </form>
-          {% else %}
-          <form method="post" action="{{ url_for('admin_users') }}" style="display:inline">
-            <input type="hidden" name="_csrf" value="{{ session.get('csrf','') }}">
-            <input type="hidden" name="action" value="ban">
-            <input type="hidden" name="username" value="{{ u.username }}">
-            <button type="submit" class="secondary">{{ t('Ban') }}</button>
-          </form>
-          {% endif %}
+      <td><div class="actions">
+        {% if u.username != g.user.username %}
+        <form method="post" action="{{ url_for('ui.admin_users') }}">
+          <input type="hidden" name="_csrf" value="{{ csrf_token() }}">
+          <input type="hidden" name="username" value="{{ u.username }}">
+          <input type="hidden" name="action" value="{{ 'unban' if u.banned else 'ban' }}">
+          <button type="submit" class="secondary">{{ t('Unban') if u.banned else t('Ban') }}</button>
+        </form>
+        <form method="post" action="{{ url_for('ui.admin_users') }}">
+          <input type="hidden" name="_csrf" value="{{ csrf_token() }}">
+          <input type="hidden" name="username" value="{{ u.username }}">
+          <input type="hidden" name="action" value="reset">
+          <input name="password" type="password" class="short" placeholder="{{ t('New password') }}" autocomplete="new-password" minlength="8" maxlength="256" required>
+          <button type="submit" class="secondary">{{ t('Reset password') }}</button>
+        </form>
         {% endif %}
-      </td>
+      </div></td>
     </tr>
     {% endfor %}
   </table>
   <h3>{{ t('Create user') }}</h3>
-  <form method="post" action="{{ url_for('admin_users') }}" style="max-width:420px">
-    <input type="hidden" name="_csrf" value="{{ session.get('csrf','') }}">
+  <form method="post" action="{{ url_for('ui.admin_users') }}" class="narrow-form">
+    <input type="hidden" name="_csrf" value="{{ csrf_token() }}">
     <input type="hidden" name="action" value="create">
-    <input name="username" placeholder="{{ t('Username') }}" required>
-    <input name="password" type="password" placeholder="{{ t('Password (>= 8 chars)') }}" required>
-    <label style="display:flex;gap:8px;align-items:center;">
-      <input type="checkbox" name="is_admin" style="width:auto"> {{ t('Admin') }}
-    </label>
+    <input name="username" placeholder="{{ t('Username') }}" maxlength="32" pattern="[A-Za-z0-9_.\-]+" autocomplete="off" required>
+    <input name="password" type="password" placeholder="{{ t('First password (at least 8 characters)') }}" autocomplete="new-password" minlength="8" maxlength="256" required>
+    <label class="check"><input type="checkbox" name="is_admin"> {{ t('Admin') }}</label>
     <button type="submit">{{ t('Create user') }}</button>
   </form>
 </div>
 
 <div class="panel">
-  <h2>{{ t('Sign control (admin only, V18)') }}</h2>
-  <div class="row">
-    <form method="post" action="{{ url_for('admin_sign') }}">
-      <input type="hidden" name="_csrf" value="{{ session.get('csrf','') }}">
+  <h2>{{ t('Sign') }}</h2>
+  <p class="muted">{{ t('The hammer sign runs around the clock unless a schedule is set. Forcing it on or off lasts one hour.') }}</p>
+  <div class="actions">
+    <form method="post" action="{{ url_for('ui.admin_sign') }}">
+      <input type="hidden" name="_csrf" value="{{ csrf_token() }}">
       <input type="hidden" name="action" value="sign_on">
       <button type="submit">{{ t('Sign on') }}</button>
     </form>
-    <form method="post" action="{{ url_for('admin_sign') }}">
-      <input type="hidden" name="_csrf" value="{{ session.get('csrf','') }}">
+    <form method="post" action="{{ url_for('ui.admin_sign') }}">
+      <input type="hidden" name="_csrf" value="{{ csrf_token() }}">
       <input type="hidden" name="action" value="sign_off">
       <button type="submit" class="secondary">{{ t('Sign off') }}</button>
     </form>
   </div>
   <h3>{{ t('Schedule') }}</h3>
-  <form method="post" action="{{ url_for('admin_sign') }}" style="max-width:420px">
-    <input type="hidden" name="_csrf" value="{{ session.get('csrf','') }}">
+  <form method="post" action="{{ url_for('ui.admin_sign') }}" class="narrow-form">
+    <input type="hidden" name="_csrf" value="{{ csrf_token() }}">
     <input type="hidden" name="action" value="schedule">
     <div class="row">
-      <div><label>{{ t('Start (HH:MM)') }}</label><input name="start" value="18:00"></div>
-      <div><label>{{ t('Stop (HH:MM)') }}</label><input name="stop" value="23:00"></div>
+      <label>{{ t('Start') }}<input name="start" type="time" value="{{ schedule.start }}" required></label>
+      <label>{{ t('Stop') }}<input name="stop" type="time" value="{{ schedule.stop }}" required></label>
     </div>
-    <label style="display:flex;gap:8px;align-items:center;">
-      <input type="checkbox" name="enabled" checked style="width:auto"> {{ t('Schedule enabled') }}
-    </label>
+    <label class="check"><input type="checkbox" name="enabled" {% if schedule.enabled %}checked{% endif %}> {{ t('Only light the sign between these times') }}</label>
     <button type="submit">{{ t('Publish schedule') }}</button>
   </form>
 </div>
@@ -79,10 +75,10 @@
 <div class="panel">
   <h2>{{ t('Audit log') }}</h2>
   <table>
-    <tr><th>{{ t('Time') }}</th><th>{{ t('Actor') }}</th><th>{{ t('Action') }}</th><th>{{ t('Detail') }}</th><th>IP</th></tr>
+    <tr><th>{{ t('Time') }}</th><th>{{ t('Who') }}</th><th>{{ t('Action') }}</th><th>{{ t('Detail') }}</th><th>IP</th></tr>
     {% for a in audit %}
     <tr>
-      <td class="muted">{{ a.ts | int | ctime }}</td>
+      <td class="muted">{{ a.ts | ctime }}</td>
       <td>{{ a.actor }}</td>
       <td>{{ a.action }}</td>
       <td>{{ a.detail }}</td>
@@ -90,5 +86,9 @@
     </tr>
     {% endfor %}
   </table>
+  <p class="muted">Lichtfabriek console {{ version }}</p>
 </div>
+{% endblock %}
+{% block scripts %}
+<script src="{{ url_for('static', filename='status.js') }}"></script>
 {% endblock %}

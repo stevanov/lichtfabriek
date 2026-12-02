@@ -1,4 +1,6 @@
-# Dev + console + tests
+# Everything for development and the tests: both services plus pytest.
 -r requirements.txt
-flask>=3.0
+-r console/requirements.txt
 pytest>=8.0
+# only so the tests can check that both crypto backends interoperate
+cryptography>=42.0
