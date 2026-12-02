@@ -8,7 +8,7 @@ import pytest
 
 from conftest import ADMIN_BOOTSTRAP, ADMIN_PASSWORD, csrf, editor_data, flashes, post
 from console.publisher import NotConnected, Unconfirmed
-from shared import schema
+from shared import schema, version
 
 STEPS = [
     {"duration_s": 3, "cubes": {"0": {"primitive": "fire", "params": {}}, "1": None}},
@@ -628,6 +628,12 @@ def report(rig, age=1, retained=False, **status):
                             "retained": retained}
 
 
+def unreadable(rig, kind="format", theirs=3, ours=2, age=120):
+    """What the publisher keeps about a status message it could not read."""
+    rig.publisher.unreadable = {"kind": kind, "theirs": theirs, "ours": ours,
+                                "received": time.time() - age}
+
+
 def view(rig, client):
     return client.get("/status.json").get_json()
 
@@ -700,6 +706,76 @@ def test_status_offline_and_of_unknown_age(rig):
     assert view(rig, admin)["headline"].startswith("Pi online")
 
 
+def test_status_says_why_the_pi_cannot_be_read(rig):
+    """A Pi on another release, or with another key, used to look exactly
+    like no Pi at all: 'No status from the Pi yet.'"""
+    admin = rig.admin()
+    unreadable(rig)
+    assert view(rig, admin) == {
+        "level": "warn", "headline": "No status from the Pi yet.",
+        "notes": ["The last message on the Pi's status topic (2 min ago) is in message "
+                  "format 3; this console uses format 2. The Pi and the console probably "
+                  "run different releases: install the same release on both."]}
+    unreadable(rig, "key", None, "k1", age=300)
+    assert view(rig, admin)["notes"] == [
+        "The last message on the Pi's status topic (5 min ago) cannot be opened with "
+        "this console's key. If it is from the Pi, PAYLOAD_KEY differs: it must be the "
+        "same on both sides."]
+    unreadable(rig, "key", "site-b", "k1")
+    assert view(rig, admin)["notes"] == [
+        "The last message on the Pi's status topic (2 min ago) uses key id site-b; this "
+        "console uses k1. If it is from the Pi, KEY_ID differs: it must be the same on "
+        "both sides, with the same PAYLOAD_KEY."]
+    for url in ("/patterns", "/admin"):
+        assert "uses key id site-b" in admin.get(url).get_data(as_text=True)
+    admin.set_cookie("lf_lang", "nl")
+    assert view(rig, admin)["notes"][0].startswith(
+        "Het laatste bericht op het statustopic van de Pi (2 min geleden) gebruikt "
+        "sleutel-id site-b; deze console gebruikt k1.")
+
+
+def test_status_keeps_quiet_about_other_peoples_messages(rig):
+    """The broker is public. While the Pi's own status is fresh, a message
+    on its topic that the console cannot read is not the Pi."""
+    admin = rig.admin()
+    report(rig)
+    unreadable(rig, "key", None, "k1")
+    assert view(rig, admin) == {
+        "level": "ok", "notes": [],
+        "headline": "Pi online · v26.11_0.0-test · showing: the default show · sign on"}
+    # once the Pi has gone quiet, it is the first thing to look at
+    report(rig, age=600)
+    status = view(rig, admin)
+    assert status["level"] == "error" and status["headline"].startswith("Pi offline")
+    assert status["notes"][0].startswith(
+        "The last message on the Pi's status topic (2 min ago) cannot be opened")
+    report(rig, age=600, retained=True, clock=False)
+    status = view(rig, admin)
+    assert status["headline"].startswith("Pi status of unknown age")
+    assert status["notes"][0].startswith("The last message on the Pi's status topic")
+
+
+def test_status_flags_a_pi_on_another_release(rig):
+    admin = rig.admin()
+    ours = rig.ctx.version
+    assert version.is_release(ours), "the tests run from a tree with a VERSION file"
+    report(rig, v=ours)
+    assert view(rig, admin)["level"] == "ok" and view(rig, admin)["notes"] == []
+    theirs = version.next_version(ours)
+    report(rig, v=theirs)
+    status = view(rig, admin)
+    assert status["level"] == "warn" and f"Pi online · {theirs} · " in status["headline"]
+    assert status["notes"] == [
+        f"The Pi runs {theirs}, this console {ours}. Keep both on the same release."]
+    # a development build has no release to compare with
+    for unknown in ("v26.11_0.0-test", "", version.UNKNOWN_VERSION, 7):
+        report(rig, v=unknown)
+        assert view(rig, admin)["notes"] == [], unknown
+    rig.ctx.version = version.UNKNOWN_VERSION
+    report(rig, v=theirs)
+    assert view(rig, admin)["notes"] == []
+
+
 def test_status_survives_a_strange_report(rig):
     admin = rig.admin()
     for strange in ({}, {"status": "nope"}, {"status": {"sign": 5, "output": [], "v": 7,
@@ -708,6 +784,15 @@ def test_status_survives_a_strange_report(rig):
         rig.publisher.report = strange
         assert admin.get("/status.json").status_code == 200
         assert admin.get("/admin").status_code == 200
+    for strange in ("nope", {}, {"kind": "format"}, {"kind": "other", "received": 1},
+                    {"kind": "key", "theirs": 5, "ours": [], "received": "x"},
+                    {"kind": "format", "theirs": None, "ours": None, "received": 1e12}):
+        rig.publisher.unreadable = strange
+        for report_too in (None, {"status": {"ts": 1, "clock": True}, "received": 0,
+                                  "retained": False}):
+            rig.publisher.report = report_too
+            assert admin.get("/status.json").status_code == 200
+            assert admin.get("/admin").status_code == 200
 
 
 def test_admin_schedule_form_shows_the_pis_schedule(rig):

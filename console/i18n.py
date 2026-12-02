@@ -90,6 +90,28 @@ NL = {
     "{n} min": "{n} min",
     "{n} h": "{n} uur",
     "{n} d": "{n} d",
+    "The last message on the Pi's status topic ({age} ago) is in message format "
+    "{theirs}; this console uses format {ours}. The Pi and the console probably run "
+    "different releases: install the same release on both.":
+        "Het laatste bericht op het statustopic van de Pi ({age} geleden) heeft "
+        "berichtformaat {theirs}; deze console gebruikt formaat {ours}. De Pi en de "
+        "console draaien waarschijnlijk verschillende releases: installeer op beide "
+        "dezelfde release.",
+    "The last message on the Pi's status topic ({age} ago) uses key id {theirs}; this "
+    "console uses {ours}. If it is from the Pi, KEY_ID differs: it must be the same on "
+    "both sides, with the same PAYLOAD_KEY.":
+        "Het laatste bericht op het statustopic van de Pi ({age} geleden) gebruikt "
+        "sleutel-id {theirs}; deze console gebruikt {ours}. Als het van de Pi komt, "
+        "verschilt KEY_ID: die moet aan beide kanten gelijk zijn, met dezelfde "
+        "PAYLOAD_KEY.",
+    "The last message on the Pi's status topic ({age} ago) cannot be opened with this "
+    "console's key. If it is from the Pi, PAYLOAD_KEY differs: it must be the same on "
+    "both sides.":
+        "Het laatste bericht op het statustopic van de Pi ({age} geleden) is niet te "
+        "openen met de sleutel van deze console. Als het van de Pi komt, verschilt "
+        "PAYLOAD_KEY: die moet aan beide kanten gelijk zijn.",
+    "The Pi runs {pi}, this console {console}. Keep both on the same release.":
+        "De Pi draait {pi}, deze console {console}. Houd beide op dezelfde release.",
     "The Pi is not showing what the console published last.":
         "De Pi toont niet wat de console het laatst heeft gepubliceerd.",
     "The LED driver ({driver}) is not responding.":
