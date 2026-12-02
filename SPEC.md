@@ -115,6 +115,7 @@ T25|x|(review 2026-12-02) kubusd: controller / engine / output split; DB lock, t
 T26|x|(review 2026-12-02) console: app factory, single guard, POST logout, forced password change for admin-chosen passwords, PBKDF2 600k with stored params, in-memory rate limit, CSP without inline code, editor.js, delete / use as template / editor keeps its state, Pi status strip, complete Dutch catalog, gunicorn + unprivileged image|V7,V11,V25,V26,V29
 T27|x|(review 2026-12-02) tests: flash safety (property), cross-language parity over the whole range, controller, MQTT transport, publisher, drivers against fakes, sd_notify incl. the daemon as systemd starts it, installer rehearsal, i18n completeness, env-example contracts|V10,V14,V17,V23
 T28|.|verify on the real Pi (part of T14): pigpio from apt on 32-bit Trixie, PWM frequency + gamma by eye, the pin map, I2C if a PCA9685 is used|V1,V10
+T29|x|release v26.11_0.0-beta1: VERSION, CHANGELOG, devel → master, tag; release files and notes published by the release workflow|V8,V10
 
 ## §B
 
