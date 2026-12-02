@@ -23,14 +23,15 @@ jobs:
           - python: "3.11"
             paho: "<2"
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
           python-version: ${{ matrix.python }}
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
-          node-version: 20
-      - run: pip install -r requirements-dev.txt
+          node-version: 24
+      # the plugin turns each failing test into an annotation on the run page
+      - run: pip install -r requirements-dev.txt pytest-github-actions-annotate-failures
       - if: matrix.paho
         run: pip install "paho-mqtt${{ matrix.paho }}"
       - run: python -m pytest -q
@@ -39,7 +40,7 @@ jobs:
     name: shell scripts
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - run: shellcheck deploy/install.sh deploy/build-release.sh
       - run: test -x deploy/install.sh -a -x deploy/build-release.sh
 
@@ -47,7 +48,7 @@ jobs:
     name: install on a real systemd
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Build the release files
         run: deploy/build-release.sh
       - name: Install (no key yet, so it must not start)
@@ -81,7 +82,7 @@ jobs:
     name: console image
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - run: docker build -f console/Dockerfile -t lichtfabriek-console .
       - name: Starts, answers, and runs unprivileged
         run: |
