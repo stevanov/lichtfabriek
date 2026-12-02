@@ -3,6 +3,23 @@
 All notable changes to Lichtfabriek. Format: reverse chronological.
 Versions follow `RELEASING.md` (v26.11_0.0-alphaN → betaN → rcN → v26.11_0.0).
 
+## Unreleased
+
+### Added
+
+- **The console says when it and the Pi do not match.** A Pi on a release
+  with another message format, or with another key, used to look exactly
+  like no Pi at all ("No status from the Pi yet."). The status strip now says
+  why the Pi's status cannot be read: another message format (the two run
+  different releases), another `KEY_ID`, or a seal that does not open with
+  the console's `PAYLOAD_KEY`. A Pi that reports another release than the
+  console's own is flagged as well. On a public broker an unreadable message
+  can be somebody else's, so this is a hint, and it stays away while the
+  Pi's own status keeps arriving.
+- kubusd's log names a console on another release (`envelope version 3, this
+  is version 2: the sender runs another release`) instead of an unsupported
+  version number.
+
 ## v26.11_0.0-beta1 — 2026-12-02
 
 Fixes for the full review of 2026-12-02 (bug list: SPEC.md §B). Until now no
