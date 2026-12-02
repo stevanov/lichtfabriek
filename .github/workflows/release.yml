@@ -1,0 +1,35 @@
+name: Release
+
+# Pushing a version tag builds the release files deploy/install.sh downloads
+# and publishes them as a GitHub release. Tags are made on master as
+# RELEASING.md describes; nothing here creates or moves a tag.
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - run: pip install -r requirements-dev.txt
+      - run: python -m pytest -q
+      - name: Build the release files
+        run: deploy/build-release.sh "$GITHUB_REF_NAME"
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          flags=""
+          case "$GITHUB_REF_NAME" in *-alpha*|*-beta*|*-rc*) flags="--prerelease" ;; esac
+          gh release create "$GITHUB_REF_NAME" dist/* deploy/install.sh \
+            --title "$GITHUB_REF_NAME" --generate-notes --verify-tag $flags
