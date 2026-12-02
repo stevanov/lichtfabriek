@@ -146,7 +146,8 @@ sudo systemctl start kubusd
 ```
 
 Upgrading is the same install command with a newer tag; configuration and
-state stay. A release that does not start is backed out by the installer, and
+state stay. Keep the console on the same release (see below). A release that
+does not start is backed out by the installer, and
 `sudo bash install.sh --rollback` goes back to the previous release by hand.
 To install without internet on the Pi, copy the release's `.tar.gz` and
 `.sha256` over and run `sudo KUBUSD_TARBALL=<file.tar.gz> bash install.sh`.
@@ -161,6 +162,13 @@ broker when it gets back online.
 cp console/.env.example console/.env     # fill in SECRET_KEY, ADMIN_PASSWORD, PAYLOAD_KEY,
 docker compose up -d --build             # MQTT_BROKER and MQTT_TOPIC_PREFIX
 ```
+
+Build it from the same release the Pi runs (`git checkout <tag>` first). The
+console and the Pi only understand each other when they speak the same
+message format; a release that changes it says so in the changelog, and then
+both have to be upgraded together. Until they match, the Pi ignores what the
+console publishes, and the console shows the Pi as offline or without a
+status.
 
 The image runs gunicorn as an unprivileged user and keeps its database in a
 Docker volume. Put a reverse proxy with HTTPS in front of it for anything but
