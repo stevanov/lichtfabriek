@@ -294,7 +294,7 @@ def test_sign_schedule_is_applied_persisted_and_beats_the_env(tmp_path):
 
 
 def override_counter(age_seconds=0.0):
-    return int((NOW - age_seconds) * 1000)
+    return int((NOW - age_seconds) * crypto.TICKS_PER_SECOND)
 
 
 def test_sign_override_runs_for_an_hour_and_survives_a_restart(rig):

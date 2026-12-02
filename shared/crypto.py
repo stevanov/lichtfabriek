@@ -13,7 +13,7 @@ envelope can be changed or moved to another topic without the key.
 
 Replay protection (V13) is the counter alone: a receiver accepts a counter
 only when it is above the last one it accepted on that topic. The sender
-takes its counter from its clock in milliseconds (`next_counter`), so a
+takes its counter from its clock in microseconds (`next_counter`), so a
 sender that lost its state still counts above everything it sent before. The
 receiver never compares against its own clock, which a Pi without an RTC
 cannot trust.
@@ -33,6 +33,12 @@ from dataclasses import dataclass
 ENVELOPE_VERSION = 2
 MIN_KEY_LENGTH = 32
 MAX_COUNTER = 2**63 - 1
+# Counter ticks per second of the sender's clock. Microseconds, not
+# milliseconds: a burst of messages moves the counter one tick each, and it
+# must not get ahead of the clock, or a sender that then lost its state would
+# start below what it already sent. A million messages a second will not
+# happen.
+TICKS_PER_SECOND = 1_000_000
 
 _NONCE_BYTES = 12
 _TAG_BYTES = 16
@@ -100,7 +106,7 @@ class PayloadAuth:
     @property
     def issued_at(self) -> float:
         """Sender's clock when the message was sealed (seconds since epoch)."""
-        return self.counter / 1000.0
+        return self.counter / TICKS_PER_SECOND
 
 
 def new_key() -> str:
@@ -135,12 +141,12 @@ def derive_key(secret: str, key_id: str) -> bytes:
 
 
 def next_counter(last: int | None, now: float | None = None) -> int:
-    """The next message counter: the clock in milliseconds, never going back.
+    """The next message counter: the clock in microseconds, never going back.
 
     `last` is the previous counter this sender used (None when it has none).
     """
-    now_ms = int((time.time() if now is None else now) * 1000)
-    return max(now_ms, (-1 if last is None else last) + 1)
+    ticks = int((time.time() if now is None else now) * TICKS_PER_SECOND)
+    return max(ticks, (-1 if last is None else last) + 1)
 
 
 def _aad(topic: str, header: bytes) -> bytes:
