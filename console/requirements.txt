@@ -1,0 +1,5 @@
+# console runtime dependencies (the web app, see console/Dockerfile)
+flask>=3.0
+gunicorn>=27.0
+paho-mqtt>=1.6
+pynacl>=1.5

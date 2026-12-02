@@ -1,25 +1,36 @@
 [Unit]
-Description=Lichtfabriek kubusd (Pi daemon)
-After=network.target pigpiod.service
-Wants=network-online.target
+Description=Lichtfabriek kubusd (LED daemon)
+Documentation=https://github.com/stevanov/lichtfabriek
+# Start after the network and the pigpio daemon when they are there, but do
+# not depend on either: kubusd runs offline and retries both by itself.
+After=network-online.target pigpiod.service
+Wants=network-online.target pigpiod.service
 
 [Service]
-# Type=notify + WATCHDOG=1 pings from the render loop (kubusd/notify.py):
-# the watchdog supervises real render health (V17) — a wedged loop stops
-# pinging and systemd restarts us; a healthy loop is never killed.
+# kubusd reports READY=1 after its first rendered frame and then feeds the
+# watchdog from the render loop (kubusd/notify.py, V17): a wedged loop is
+# restarted, a healthy one is left alone.
 Type=notify
+NotifyAccess=main
+WatchdogSec=60
+TimeoutStartSec=120
 User=__KUBUSD_USER__
 Group=__KUBUSD_USER__
 WorkingDirectory=__KUBUSD_INSTALL_DIR__
-EnvironmentFile=__KUBUSD_ENV_FILE__
 ExecStart=__KUBUSD_PYTHON__ -m kubusd run --config __KUBUSD_ENV_FILE__
+Environment=PYTHONUNBUFFERED=1
 Restart=always
 RestartSec=5
-WatchdogSec=60
+# exit status 2 = configuration error: restarting cannot fix that
+RestartPreventExitStatus=2
 # SD-card friendly (V16): no core dumps
 LimitCORE=0
-# kubusd talks to pigpiod over its socket, no root needed
+# kubusd needs no privileges: it talks to pigpiod over a socket (V1) or to
+# the I2C bus through its group. Only its data directory is writable.
 NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=__KUBUSD_DATA_DIR__
+PrivateTmp=yes
 
 [Install]
 WantedBy=multi-user.target

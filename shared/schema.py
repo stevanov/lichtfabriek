@@ -1,275 +1,287 @@
-"""Lichtfabriek shared MQTT message schema + validation.
+"""Lichtfabriek MQTT topics and message shapes, with strict validation.
 
-Topics and message shapes (SPEC §I). Validation is strict on both kubusd and
-console (V2). Safety caps (V14) enforced here so both sides share the rules.
+Both ends validate with this module (V2), so the safety caps (V14) are the
+same in the console and on the Pi. Every validator raises ValueError and
+nothing else, whatever it is given; unknown keys are refused rather than
+ignored.
 
-alpha2: a pattern is a SEQUENCE of steps (SPEC §C, V21/V22):
+Topics, under a configurable prefix (default `lichtfabriek`):
 
-    {pattern_id, pattern_hash,
-     steps: [
-       {duration_s: float, cubes: {0: {primitive, params} | null,
-                                   1: {primitive, params} | null,
-                                   2: {primitive, params} | null}},
-       ...
-     ]}
+    <prefix>/pattern/set     console -> Pi, retained
+        {pattern_id, pattern_hash, steps: [{duration_s, cubes}, ...]}
+        {pattern_id, pattern_hash, primitive, params}   legacy, one step (V22)
+        {default: true}                                 back to the default show
+    <prefix>/sign/set        console -> Pi, not retained (a momentary command)
+        {on: bool}
+    <prefix>/sign/schedule   console -> Pi, retained
+        {schedule: {enabled, start: "HH:MM", stop: "HH:MM"}}
+    <prefix>/status          Pi -> console, retained heartbeat
 
-Legacy single-primitive messages (pre-alpha2) are still accepted and
-normalized to a one-step sequence (V22).
+A step is `{duration_s, cubes: {"0": spec | null, "1": ..., "2": ...}}` with
+spec = `{primitive, params}`. Cube 0 is the topmost tank (V24). A cube that
+is null or missing keeps what it showed in the previous step (V21).
 """
 
 from __future__ import annotations
 
+import hashlib
+import json
 import re
+from dataclasses import dataclass
 
-# MQTT topics (SPEC §I). `lichtfabriek/control` was removed 2026-11-26:
-# its commands (status/reset/reboot) were never implemented and audited
-# as no-ops (review finding).
-TOPIC_PATTERN_SET = "lichtfabriek/pattern/set"
-TOPIC_SIGN_SET = "lichtfabriek/sign/set"
-TOPIC_SIGN_SCHEDULE = "lichtfabriek/sign/schedule"
-ALL_TOPICS = {
-    TOPIC_PATTERN_SET,
-    TOPIC_SIGN_SET,
-    TOPIC_SIGN_SCHEDULE,
-}
+from shared.animation import (
+    MAX_BRIGHTNESS,
+    MAX_SEED,
+    MAX_SPEED,
+    MIN_COLORS,
+    MIN_SPEED,
+    NUM_CUBES,
+)
+from shared.animation import PRIMITIVES as _TABLE
 
-# Safety caps (V14). The strobe floor is 0.35 s (~2.86 Hz): STRICTLY below the
-# 3 Hz cap (review 2026-11-26: 1/3 s produced exactly 3.0 Hz, not <3 Hz).
-MAX_STROBE_HZ = 3.0
-MIN_STROBE_PERIOD = 0.35
-MAX_BRIGHTNESS = 1.0
-MAX_MESSAGE_BYTES = 8192  # sequences grow the payload (alpha2)
-MAX_COLORS = 64
-MAX_COLOR_CHANNELS = 3
-MIN_SPEED = 0.01
-MAX_SPEED = 20.0
-MIN_OFFSET = 0.0
-MAX_OFFSET = 1.0  # fraction of one animation cycle (phase offset, knight sweep etc.)
+PRIMITIVES = frozenset(_TABLE)
 
-# Sequence bounds (alpha2, V14)
+# Safety caps (V14). Speed and brightness limits live with the primitives.
+MAX_MESSAGE_BYTES = 8192
+MAX_COLORS = 16
 MAX_STEPS = 20
 MIN_STEP_DURATION = 0.5
-MAX_TOTAL_DURATION = 600.0  # seconds = 10 min
-LEGACY_STEP_DURATION = 60.0  # legacy single-primitive -> one step loops
+MAX_TOTAL_DURATION = 600.0
+LEGACY_STEP_DURATION = 60.0
 
-# Pattern primitives (SPEC §C animation model). 'sign' is NOT user-selectable:
-# the sign runs its own fixed hammer animation (SPEC §C, scheduler.py).
-PRIMITIVES = {
-    "rainbow",
-    "pulse",
-    "fade",
-    "chase",
-    "holiday",
-    "off",
-    # alpha2 additions
-    "random",
-    "fire",
-    "sparkle",
-    "huesweep",
-    "sine",
-    "strobe",
-    "police",
-    "knight",
-    "static",
-}
+DEFAULT_TOPIC_PREFIX = "lichtfabriek"
 
 _ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
-
-MAX_META_LEN = 128
-
-NUM_CUBES = 3
-
-
-def _check_meta(meta: dict) -> None:
-    for key in ("title", "creator", "description"):
-        if key in meta and not isinstance(meta[key], str):
-            raise ValueError(f"meta.{key} must be a string")
-        if isinstance(meta.get(key), str) and len(meta[key]) > MAX_META_LEN:
-            raise ValueError(f"meta.{key} too long")
+_PREFIX_RE = re.compile(r"^[A-Za-z0-9_-]+(/[A-Za-z0-9_-]+)*$")
+_HHMM_RE = re.compile(r"^([01]\d|2[0-3]):[0-5]\d$")
+_CUBE_KEYS = tuple(str(i) for i in range(NUM_CUBES))
+_PARAM_KEYS = {"speed", "brightness", "offset", "seed", "colors"}
 
 
-# per-primitive minimum `colors` arity (review 2026-11-26: a 1-color sine
-# used to raise IndexError at render time and crash-loop kubusd on resume)
-MIN_COLORS_FOR = {
-    "sine": 2,      # blends colors[0] and colors[1]
-}
-# primitives that read params.seed (must be an integer: a list/dict seed
-# raises TypeError inside random.Random)
-SEEDED_PRIMITIVES = {"holiday", "random", "fire", "sparkle"}
-MAX_SEED = 2**31 - 1
+# ---- topics ----
+
+@dataclass(frozen=True)
+class Topics:
+    prefix: str
+
+    @property
+    def pattern_set(self) -> str:
+        return f"{self.prefix}/pattern/set"
+
+    @property
+    def sign_set(self) -> str:
+        return f"{self.prefix}/sign/set"
+
+    @property
+    def sign_schedule(self) -> str:
+        return f"{self.prefix}/sign/schedule"
+
+    @property
+    def status(self) -> str:
+        return f"{self.prefix}/status"
+
+    @property
+    def inbound(self) -> tuple[str, ...]:
+        """What the Pi subscribes to."""
+        return (self.pattern_set, self.sign_set, self.sign_schedule)
 
 
-def _validate_seed(primitive: str, params: dict) -> None:
-    seed = params.get("seed")
-    if seed is None:
-        return
-    if primitive in SEEDED_PRIMITIVES:
-        if not isinstance(seed, int) or isinstance(seed, bool):
-            raise ValueError(f"params.seed must be an integer for {primitive!r}")
-        if not (0 <= seed <= MAX_SEED):
-            raise ValueError(f"params.seed out of range [0,{MAX_SEED}]")
-
-
-def _validate_color_arity(primitive: str, colors: list) -> None:
-    minimum = MIN_COLORS_FOR.get(primitive, 1)
-    if len(colors) < minimum:
+def check_topic_prefix(prefix: str, name: str = "MQTT_TOPIC_PREFIX") -> None:
+    if (not isinstance(prefix, str) or len(prefix) > 64
+            or not _PREFIX_RE.match(prefix)):
         raise ValueError(
-            f"primitive {primitive!r} needs at least {minimum} color(s), "
-            f"got {len(colors)}")
+            f"{name} must be 1-64 characters of A-Z a-z 0-9 _ - in levels "
+            f"separated by '/', got {prefix!r}")
 
 
-def validate_params(params: dict, primitive: str | None = None) -> None:
-    """Validate primitive params + safety caps (V14). Raises ValueError."""
-    if not isinstance(params, dict):
-        raise ValueError("params must be an object")
-    speed = params.get("speed", 1.0)
-    if not isinstance(speed, (int, float)) or isinstance(speed, bool):
-        raise ValueError("params.speed must be a number")
-    if not (MIN_SPEED <= speed <= MAX_SPEED):
-        raise ValueError(f"params.speed out of range [{MIN_SPEED},{MAX_SPEED}]")
-    colors = params.get("colors")
-    if colors is not None:
+def topics(prefix: str = DEFAULT_TOPIC_PREFIX) -> Topics:
+    check_topic_prefix(prefix)
+    return Topics(prefix)
+
+
+# ---- small checks ----
+
+def _number(value, what: str, lo: float, hi: float) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{what} must be a number")
+    if not lo <= value <= hi:  # also refuses NaN
+        raise ValueError(f"{what} must be between {lo} and {hi}")
+    return float(value)
+
+
+def _only_keys(obj: dict, allowed, what: str) -> None:
+    for key in obj:
+        if key not in allowed:
+            raise ValueError(f"{what} has an unknown field {key!r}")
+
+
+def _object(value, what: str) -> dict:
+    if not isinstance(value, dict):
+        raise ValueError(f"{what} must be an object")
+    return value
+
+
+def _ident(value, what: str) -> str:
+    if not isinstance(value, str) or not _ID_RE.match(value):
+        raise ValueError(f"{what} must be 1-64 characters of A-Z a-z 0-9 _ -")
+    return value
+
+
+# ---- patterns ----
+
+def _channel(value) -> int | float:
+    value = _number(value, "a color channel", 0, 255)
+    return int(value) if value.is_integer() else value
+
+
+def canonical_params(primitive: str, params) -> dict:
+    """Validate one primitive's params and return a clean copy."""
+    if primitive not in PRIMITIVES:
+        raise ValueError(f"unknown primitive {primitive!r}")
+    params = _object(params, "params")
+    _only_keys(params, _PARAM_KEYS, "params")
+    out: dict = {}
+    if "speed" in params:
+        out["speed"] = _number(params["speed"], "params.speed", MIN_SPEED, MAX_SPEED)
+    if "brightness" in params:
+        out["brightness"] = _number(
+            params["brightness"], "params.brightness", 0.0, MAX_BRIGHTNESS)
+    if "offset" in params:
+        out["offset"] = _number(params["offset"], "params.offset", 0.0, 1.0)
+    if "seed" in params:
+        seed = params["seed"]
+        if isinstance(seed, bool) or not isinstance(seed, int):
+            raise ValueError("params.seed must be a whole number")
+        if not 0 <= seed <= MAX_SEED:
+            raise ValueError(f"params.seed must be between 0 and {MAX_SEED}")
+        out["seed"] = seed
+    if "colors" in params:
+        colors = params["colors"]
         if not isinstance(colors, list) or not colors:
             raise ValueError("params.colors must be a non-empty list")
         if len(colors) > MAX_COLORS:
-            raise ValueError(f"params.colors too long ({len(colors)} > {MAX_COLORS})")
-        for c in colors:
-            if (not isinstance(c, list) or len(c) != MAX_COLOR_CHANNELS
-                    or not all(isinstance(x, (int, float))
-                               and not isinstance(x, bool) and 0 <= x <= 255
-                               for x in c)):
-                raise ValueError("each color must be [r,g,b] 0..255")
-    if primitive is not None:
-        if colors is not None:
-            _validate_color_arity(primitive, colors)
-        _validate_seed(primitive, params)
-    brightness = params.get("brightness", 1.0)
-    if not isinstance(brightness, (int, float)) or isinstance(brightness, bool):
-        raise ValueError("params.brightness must be a number")
-    if not (0 <= brightness <= MAX_BRIGHTNESS):
-        raise ValueError("params.brightness out of range")
-    offset = params.get("offset", 0.0)
-    if not isinstance(offset, (int, float)) or isinstance(offset, bool):
-        raise ValueError("params.offset must be a number")
-    if not (MIN_OFFSET <= offset <= MAX_OFFSET):
-        raise ValueError(f"params.offset out of range [{MIN_OFFSET},{MAX_OFFSET}]")
-
-
-def _validate_cube_spec(cube_spec, cube_idx: int) -> None:
-    """Validate one cube entry: null (persist) or {primitive, params}."""
-    if cube_spec is None:
-        return  # persist previous step (V21)
-    if not isinstance(cube_spec, dict):
-        raise ValueError(f"cubes.{cube_idx} must be an object or null")
-    primitive = cube_spec.get("primitive")
-    if primitive not in PRIMITIVES:
-        raise ValueError(f"cubes.{cube_idx}.primitive unknown {primitive!r}")
-    validate_params(cube_spec.get("params", {}), primitive=primitive)
-
-
-def _validate_step(step: dict, idx: int) -> None:
-    if not isinstance(step, dict):
-        raise ValueError(f"steps[{idx}] must be an object")
-    duration = step.get("duration_s")
-    if not isinstance(duration, (int, float)) or isinstance(duration, bool):
-        raise ValueError(f"steps[{idx}].duration_s must be a number")
-    if not (MIN_STEP_DURATION <= duration):
-        raise ValueError(
-            f"steps[{idx}].duration_s too short (min {MIN_STEP_DURATION}s)")
-    cubes = step.get("cubes")
-    if not isinstance(cubes, dict):
-        raise ValueError(f"steps[{idx}].cubes must be an object")
-    keys = set(cubes.keys())
-    if not keys:
-        raise ValueError(f"steps[{idx}].cubes is empty")
-    for k in keys:
-        if k not in ("0", "1", "2"):
-            raise ValueError(f"steps[{idx}].cubes key {k!r} invalid (0-2)")
-    for ci in range(NUM_CUBES):
-        if str(ci) in cubes:
-            _validate_cube_spec(cubes[str(ci)], ci)
-
-
-def normalize_pattern(msg: dict) -> dict:
-    """Return the canonical steps form of a pattern message (V22).
-
-    Accepts both legacy `{primitive, params}` and alpha2 `{steps: [...]}`.
-    Raises ValueError on invalid input.
-    """
-    pattern_id = msg.get("pattern_id")
-    if not isinstance(pattern_id, str) or not _ID_RE.match(pattern_id):
-        raise ValueError("pattern_id invalid")
-    pattern_hash = msg.get("pattern_hash")
-    if not isinstance(pattern_hash, str) or not _ID_RE.match(pattern_hash):
-        raise ValueError("pattern_hash invalid")
-
-    if "steps" in msg:
-        steps = msg["steps"]
-        if not isinstance(steps, list) or not steps:
-            raise ValueError("steps must be a non-empty list")
-        if len(steps) > MAX_STEPS:
-            raise ValueError(f"steps too many ({len(steps)} > {MAX_STEPS})")
-        total = 0.0
-        for i, step in enumerate(steps):
-            _validate_step(step, i)
-            total += step["duration_s"]
-        if total > MAX_TOTAL_DURATION:
             raise ValueError(
-                f"total sequence too long ({total:.1f}s > {MAX_TOTAL_DURATION}s)")
-        return {
-            "pattern_id": pattern_id,
-            "pattern_hash": pattern_hash,
-            "steps": steps,
-        }
+                f"params.colors has {len(colors)} colors, the limit is {MAX_COLORS}")
+        minimum = MIN_COLORS.get(_TABLE[primitive].get("colors"), 1)
+        if len(colors) < minimum:
+            raise ValueError(
+                f"primitive {primitive!r} needs at least {minimum} colors, "
+                f"got {len(colors)}")
+        clean = []
+        for color in colors:
+            if not isinstance(color, list) or len(color) != 3:
+                raise ValueError("each color must be [r, g, b] with values 0-255")
+            clean.append([_channel(c) for c in color])
+        out["colors"] = clean
+    return out
 
-    # legacy single-primitive form (V22)
-    primitive = msg.get("primitive")
-    if primitive not in PRIMITIVES:
-        raise ValueError(f"unknown primitive {primitive!r}")
-    params = msg.get("params", {})
-    validate_params(params, primitive=primitive)
-    cube_spec = {"primitive": primitive, "params": params}
+
+def _canonical_spec(spec, what: str) -> dict | None:
+    if spec is None:
+        return None
+    spec = _object(spec, what)
+    _only_keys(spec, ("primitive", "params"), what)
+    primitive = spec.get("primitive")
+    if not isinstance(primitive, str) or primitive not in PRIMITIVES:
+        raise ValueError(f"{what}.primitive is unknown: {primitive!r}")
+    return {"primitive": primitive,
+            "params": canonical_params(primitive, spec.get("params", {}))}
+
+
+def canonical_steps(steps) -> list[dict]:
+    """Validate a list of steps (per-step caps and sequence bounds, V14) and
+    return the canonical form: float durations, all three cubes present."""
+    if not isinstance(steps, list) or not steps:
+        raise ValueError("steps must be a non-empty list")
+    if len(steps) > MAX_STEPS:
+        raise ValueError(f"too many steps ({len(steps)}, the limit is {MAX_STEPS})")
+    out = []
+    total = 0.0
+    for i, step in enumerate(steps):
+        what = f"steps[{i}]"
+        step = _object(step, what)
+        _only_keys(step, ("duration_s", "cubes"), what)
+        duration = _number(step.get("duration_s"), f"{what}.duration_s",
+                           MIN_STEP_DURATION, MAX_TOTAL_DURATION)
+        cubes = _object(step.get("cubes"), f"{what}.cubes")
+        if not cubes:
+            raise ValueError(f"{what}.cubes is empty")
+        _only_keys(cubes, _CUBE_KEYS, f"{what}.cubes")
+        out.append({
+            "duration_s": duration,
+            "cubes": {key: _canonical_spec(cubes.get(key), f"{what}.cubes.{key}")
+                      for key in _CUBE_KEYS},
+        })
+        total += duration
+    if total > MAX_TOTAL_DURATION:
+        raise ValueError(
+            f"total sequence too long ({total:.1f} s, the limit is "
+            f"{MAX_TOTAL_DURATION:.0f} s)")
+    return out
+
+
+def pattern_hash(steps: list[dict]) -> str:
+    """Content hash of canonical steps: the same pattern always hashes the
+    same. The Pi logs it next to the pattern id (V19)."""
+    blob = json.dumps(steps, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(blob.encode()).hexdigest()[:16]
+
+
+def normalize_pattern(msg) -> dict:
+    """Validate a pattern/set message and return its canonical form:
+    `{"default": True}` or `{"pattern_id", "pattern_hash", "steps"}`."""
+    msg = _object(msg, "pattern message")
+    if "default" in msg:
+        if msg["default"] is not True or len(msg) != 1:
+            raise ValueError("a default-show message must be exactly {default: true}")
+        return {"default": True}
+    if "steps" in msg:
+        _only_keys(msg, ("pattern_id", "pattern_hash", "steps"), "pattern message")
+        steps = canonical_steps(msg["steps"])
+    else:
+        # legacy single-primitive form: one step, all cubes (V22)
+        _only_keys(msg, ("pattern_id", "pattern_hash", "primitive", "params"),
+                   "pattern message")
+        spec = _canonical_spec(
+            {"primitive": msg.get("primitive"), "params": msg.get("params", {})},
+            "pattern message")
+        steps = [{"duration_s": LEGACY_STEP_DURATION,
+                  "cubes": {key: spec for key in _CUBE_KEYS}}]
     return {
-        "pattern_id": pattern_id,
-        "pattern_hash": pattern_hash,
-        "steps": [{
-            "duration_s": LEGACY_STEP_DURATION,
-            "cubes": {"0": cube_spec, "1": cube_spec, "2": cube_spec},
-        }],
+        "pattern_id": _ident(msg.get("pattern_id"), "pattern_id"),
+        "pattern_hash": _ident(msg.get("pattern_hash"), "pattern_hash"),
+        "steps": steps,
     }
 
 
-def validate_pattern(msg: dict) -> None:
-    """Validate a pattern/set message (either form). Raises ValueError."""
-    normalize_pattern(msg)  # raises on any problem
-    _check_meta(msg.get("meta") or {})
+# ---- sign ----
+
+def validate_sign_set(msg) -> dict:
+    msg = _object(msg, "sign/set message")
+    _only_keys(msg, ("on",), "sign/set message")
+    if not isinstance(msg.get("on"), bool):
+        raise ValueError("sign/set needs a boolean 'on'")
+    return {"on": msg["on"]}
 
 
-def validate_sign_set(msg: dict) -> None:
-    on = msg.get("on")
-    if not isinstance(on, bool):
-        raise ValueError("sign/set requires boolean 'on'")
+def canonical_schedule(schedule) -> dict:
+    """Validate a sign schedule: lit from `start` to `stop` (local time, may
+    run past midnight) when `enabled`; a disabled schedule means always on."""
+    schedule = _object(schedule, "schedule")
+    _only_keys(schedule, ("enabled", "start", "stop"), "schedule")
+    enabled = schedule.get("enabled", True)
+    if not isinstance(enabled, bool):
+        raise ValueError("schedule.enabled must be true or false")
+    out = {"enabled": enabled}
+    for key in ("start", "stop"):
+        value = schedule.get(key)
+        if not isinstance(value, str) or not _HHMM_RE.match(value):
+            raise ValueError(f"schedule.{key} must be a time HH:MM (00:00-23:59)")
+        out[key] = value
+    return out
 
 
-def validate_sign_schedule(msg: dict) -> None:
-    sched = msg.get("schedule")
-    if not isinstance(sched, dict):
-        raise ValueError("sign/schedule requires object 'schedule'")
-    for k in ("start", "stop"):
-        v = sched.get(k)
-        if not isinstance(v, str) or not re.match(r"^\d{2}:\d{2}$", v):
-            raise ValueError(f"schedule.{k} must be HH:MM")
-    if "enabled" in sched and not isinstance(sched["enabled"], bool):
-        raise ValueError("schedule.enabled must be bool")
-
-
-def validate_for_topic(topic: str, msg: dict) -> None:
-    """Dispatch validation by topic. Raises ValueError."""
-    if topic == TOPIC_PATTERN_SET:
-        validate_pattern(msg)
-    elif topic == TOPIC_SIGN_SET:
-        validate_sign_set(msg)
-    elif topic == TOPIC_SIGN_SCHEDULE:
-        validate_sign_schedule(msg)
-    else:
-        raise ValueError(f"unknown topic {topic!r}")
+def validate_sign_schedule(msg) -> dict:
+    msg = _object(msg, "sign/schedule message")
+    _only_keys(msg, ("schedule",), "sign/schedule message")
+    return {"schedule": canonical_schedule(msg.get("schedule"))}

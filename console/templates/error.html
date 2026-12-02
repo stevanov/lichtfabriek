@@ -1,0 +1,16 @@
+{% extends "base.html" %}
+{% block title %}{{ code }} — Lichtfabriek{% endblock %}
+{% block content %}
+<div class="panel narrow">
+  <h1>{{ code }}</h1>
+  <p>
+    {%- if code == 400 %}{{ t('That request was not valid. Reload the page and try again.') }}
+    {%- elif code == 403 %}{{ t('You are not allowed to do that.') }}
+    {%- elif code == 404 %}{{ t('That page does not exist.') }}
+    {%- elif code == 413 %}{{ t('That is too much data.') }}
+    {%- elif code == 429 %}{{ t('Rate limit reached — try again in a minute.') }}
+    {%- endif %}
+  </p>
+  <p><a href="{{ url_for('ui.patterns') }}">{{ t('Patterns') }}</a></p>
+</div>
+{% endblock %}
