@@ -1,4 +1,13 @@
-"""kubusd CLI: run (daemon), sim (simulator), smoke (hardware test)."""
+"""kubusd command line.
+
+    kubusd run             the daemon (systemd), on the configured output driver
+    kubusd sim             the same daemon rendering to the terminal (V4)
+    kubusd smoke           hardware smoke test: every output in turn
+    kubusd keygen          print a new PAYLOAD_KEY
+    kubusd reset-counters  forget the replay counters (see README)
+
+All but keygen take --config <env file>; without it the environment is used.
+"""
 
 from __future__ import annotations
 
@@ -8,203 +17,208 @@ import signal
 import sys
 import threading
 import time
-from pathlib import Path
 
-DEFAULT_SHOW = ("rainbow", {"speed": 1.0, "brightness": 0.6})
-PRUNE_INTERVAL = 60.0  # seconds between TTL sweeps (V15)
+log = logging.getLogger("kubusd")
+
+EXIT_CONFIG = 2  # the unit does not restart on this status
 
 
 def _setup_logging(level: str) -> None:
     logging.basicConfig(
-        level=getattr(logging, level.upper(), logging.INFO),
+        level=getattr(logging, level, logging.INFO),
         format="%(asctime)s %(name)s %(levelname)s %(message)s",
     )
 
 
-def _install_signal_handlers(stop: threading.Event) -> None:
-    """SIGTERM/SIGINT -> clean shutdown: output.close() zeroes the LEDs."""
-
-    def _sig(signum, frame):
-        stop.set()
-
-    for sig in (signal.SIGTERM, signal.SIGINT):
-        signal.signal(sig, _sig)
+class ConfigError(Exception):
+    pass
 
 
-def _is_off_steps(steps) -> bool:
-    """True when every step is just 'off' for every cube (used for resume)."""
-    if not steps:
-        return True
-    for step in steps:
-        for ci in ("0", "1", "2"):
-            spec = step.get("cubes", {}).get(ci)
-            if spec and spec.get("primitive") != "off":
-                return False
-    return True
-
-
-def _resume_or_default(db, engine, log) -> None:
-    """Resume last-good pattern (V3) or run the default show."""
-    active = db.get_active_pattern()
-    if active and not _is_off_steps(active.get("steps")):
-        engine.set_pattern(active["steps"])
-        log.info("resumed last-good pattern %s", active["pattern_id"])
-    else:
-        engine.set_pattern(*DEFAULT_SHOW)
-        log.info("default show (rainbow)")
-
-
-def _render_loop(db, engine, output, scheduler, cfg, stop: threading.Event,
-                 watchdog: bool) -> None:
-    """Shared render loop: render, ping the watchdog, sweep TTLs (V15)."""
-    from kubusd.notify import watchdog_ping
-
-    log = logging.getLogger("kubusd")
-    last_prune = 0.0
-    while not stop.is_set():
-        frame = engine.step()
-        frame.sign = scheduler.sign_frame()  # fixed hammer animation (SPEC §C)
-        output.set_frame(frame)
-        if watchdog:
-            watchdog_ping()
-        now = time.time()
-        if now - last_prune >= PRUNE_INTERVAL:
-            last_prune = now
-            if db.prune_expired(now):
-                # active pattern's TTL passed -> back to the default show
-                log.info("active pattern expired -> default show")
-                engine.set_pattern(*DEFAULT_SHOW)
-        stop.wait(1.0 / cfg.frame_rate)
-
-
-def _load_cfg(args) -> "Config":
+def _load_cfg(args):
     from kubusd.config import Config
 
-    dotenv = Path(args.config) if args.config else None
-    cfg = Config.from_env(dotenv)
-    cfg.validate()
+    try:
+        cfg = Config.from_env(args.config, required=args.config is not None)
+        cfg.validate()
+    except ValueError as e:
+        raise ConfigError(str(e)) from None
     return cfg
 
 
-def cmd_run(args) -> int:
-    """kubusd run — real daemon on the Pi (headless, systemd)."""
+def render_loop(engine, sign, output, frame_rate: int, stop: threading.Event,
+                notifier, clock=time.monotonic) -> None:
+    """Render frames at a steady rate until `stop` is set.
+
+    Reports READY after the first frame and feeds the watchdog from here, so
+    systemd supervises the thing that matters: frames being rendered (V17).
+    """
+    interval = 1.0 / frame_rate
+    next_frame = clock()
+    last_ping = float("-inf")
+    ready = False
+    failures = 0
+    while not stop.is_set():
+        now = clock()
+        try:
+            output.show(engine.render(now), sign.frame(now), now)
+        except Exception:  # noqa: BLE001 - nothing may end the loop
+            failures += 1
+            if failures <= 5 or failures % 1000 == 0:
+                log.exception("frame failed (%d so far)", failures)
+        else:
+            if not ready:
+                ready = True
+                notifier.ready("rendering")
+            if (notifier.watchdog_interval is not None
+                    and now - last_ping >= notifier.watchdog_interval):
+                last_ping = now
+                notifier.watchdog()
+        next_frame += interval
+        delay = next_frame - clock()
+        if delay < -interval:
+            next_frame = clock()  # fell behind: drop frames, do not catch up
+        elif delay > 0:
+            stop.wait(delay)
+
+
+def _serve(args, driver: str | None) -> int:
+    from kubusd.controller import Controller
     from kubusd.db import DB
     from kubusd.engine import Engine
-    from kubusd.mqtt import MQTTClient
+    from kubusd.mqtt import MqttLink, StatusReporter
+    from kubusd.notify import Notifier
     from kubusd.output import make_output
-    from kubusd.scheduler import SignScheduler
+    from kubusd.scheduler import SignControl
+    from shared.version import release_version
 
     cfg = _load_cfg(args)
     _setup_logging(cfg.log_level)
-    log = logging.getLogger("kubusd")
+    for warning in cfg.warnings:
+        log.warning(warning)
     stop = threading.Event()
-    _install_signal_handlers(stop)
+    for signum in (signal.SIGTERM, signal.SIGINT):
+        signal.signal(signum, lambda *_: stop.set())
+
+    version = release_version()
+    notifier = Notifier()
     db = DB(cfg.sqlite_path)
-    engine = Engine(cfg.frame_rate)
-    output = make_output(cfg, simulator=False)
-    mqtt = MQTTClient(cfg, db, engine, output)
-    scheduler = SignScheduler(cfg, db, output)
+    engine = Engine()
+    sign = SignControl(cfg.tzinfo)
+    output = make_output(cfg, driver)
+    controller = Controller(cfg, db, engine, sign, version=version)
+    controller.restore()
+    link = MqttLink(cfg, controller.handle)
+    reporter = StatusReporter(link, controller, output, db, cfg.status_interval)
+    controller.on_change = reporter.request
+    link.on_connected = reporter.request
     try:
-        _resume_or_default(db, engine, log)
-        engine.start()
-        scheduler.start()
-        mqtt.connect()
-        log.info("kubusd running (frame_rate=%s)", cfg.frame_rate)
-        _render_loop(db, engine, output, scheduler, cfg, stop, watchdog=True)
+        link.start()
+        reporter.start()
+        log.info("kubusd %s running: driver %s, %d fps, topics %s/#", version,
+                 output.driver.name, cfg.frame_rate, cfg.mqtt_topic_prefix)
+        render_loop(engine, sign, output, cfg.frame_rate, stop, notifier)
     finally:
+        notifier.stopping()
         stop.set()
-        engine.stop()
-        mqtt.stop()
-        scheduler.stop()
-        output.close()
+        reporter.stop()
+        reporter.join(2)
+        try:
+            reporter.publish(stopping=True)  # tell the console we are going
+        except Exception:  # noqa: BLE001
+            pass
+        link.stop()
+        output.close()  # all outputs off
         db.close()
+        log.info("kubusd stopped")
     return 0
+
+
+def cmd_run(args) -> int:
+    return _serve(args, None)
 
 
 def cmd_sim(args) -> int:
-    """kubusd sim — headless simulator, ANSI output, no pigpio (V4)."""
-    from kubusd.db import DB
-    from kubusd.engine import Engine
-    from kubusd.mqtt import MQTTClient
-    from kubusd.output import SimulatorOutput
-    from kubusd.scheduler import SignScheduler
-
-    cfg = _load_cfg(args)
-    _setup_logging(cfg.log_level)
-    log = logging.getLogger("kubusd")
-    stop = threading.Event()
-    _install_signal_handlers(stop)
-    db = DB(cfg.sqlite_path)
-    engine = Engine(cfg.frame_rate)
-    output = SimulatorOutput(cols=cfg.sim_cols)
-    mqtt = MQTTClient(cfg, db, engine, output)
-    scheduler = SignScheduler(cfg, db, output)
-    try:
-        _resume_or_default(db, engine, log)
-        engine.start()
-        scheduler.start()
-        mqtt.connect()
-        log.info(
-            "kubusd simulator — press Ctrl-C to stop (broker=%s)", cfg.mqtt_broker)
-        _render_loop(db, engine, output, scheduler, cfg, stop, watchdog=False)
-    finally:
-        stop.set()
-        engine.stop()
-        mqtt.stop()
-        scheduler.stop()
-        output.close()
-        db.close()
-    return 0
+    return _serve(args, "sim")
 
 
 def cmd_smoke(args) -> int:
-    """kubusd smoke — hardware smoke test on the real Pi (V12)."""
-    from kubusd.config import Config
-    from kubusd.output import PigpioOutput
-    from kubusd.engine import Frame
+    """Light each PWM channel and each sign output in turn (V12)."""
+    from kubusd.output import NUM_PWM, NUM_SIGN, make_output
 
     cfg = _load_cfg(args)
-    logging.basicConfig(level=logging.INFO)
-    log = logging.getLogger("kubusd.smoke")
-    out = PigpioOutput(cfg.pwm_pins, cfg.sign_pins, cfg.pigpiod_host, cfg.pigpiod_port)
+    _setup_logging("INFO")
+    for warning in cfg.warnings:
+        log.warning(warning)
+    output = make_output(cfg, guard=False)
+    names = ("red", "green", "blue")
     try:
-        # sweep each PWM channel 0 -> max -> 0
-        for ch in range(9):
-            f = Frame()
-            f.strips = [[0.0, 0.0, 0.0]] * 3
-            strip, color = divmod(ch, 3)
-            col = [0.0, 0.0, 0.0]
-            col[color] = 1.0
-            f.strips[strip] = col
-            out.set_frame(f)
-            time.sleep(0.4)
-            log.info("PWM channel %d (strip %d color %d) OK", ch, strip, color)
-        # toggle each sign output
-        for s in range(5):
-            f = Frame()
-            f.sign = [False] * 5
-            f.sign[s] = True
-            out.set_frame(f)
-            time.sleep(0.4)
-            log.info("sign output %d OK", s)
-        log.info("smoke test passed: all 9 PWM + 5 sign outputs driven")
+        for channel in range(NUM_PWM):
+            cube, color = divmod(channel, 3)
+            colors = [[0.0, 0.0, 0.0] for _ in range(NUM_PWM // 3)]
+            colors[cube][color] = 1.0
+            if not output.show(colors, [False] * NUM_SIGN):
+                log.error("smoke test failed: %s", output.last_error)
+                return 1
+            log.info("cube %d %s", cube, names[color])
+            time.sleep(args.hold)
+        for index in range(NUM_SIGN):
+            sign = [i == index for i in range(NUM_SIGN)]
+            if not output.show([[0.0, 0.0, 0.0]] * (NUM_PWM // 3), sign):
+                log.error("smoke test failed: %s", output.last_error)
+                return 1
+            log.info("sign output %d", index)
+            time.sleep(args.hold)
+        log.info("smoke test done: %d PWM channels and %d sign outputs driven "
+                 "through %s", NUM_PWM, NUM_SIGN, output.driver.name)
         return 0
     finally:
-        out.close()
+        output.close()
+
+
+def cmd_keygen(args) -> int:
+    from shared.crypto import new_key
+
+    print(new_key())
+    return 0
+
+
+def cmd_reset_counters(args) -> int:
+    from kubusd.db import DB
+
+    cfg = _load_cfg(args)
+    db = DB(cfg.sqlite_path)
+    try:
+        if not db.persistent:
+            print("kubusd: the database could not be opened", file=sys.stderr)
+            return 1
+        print(f"forgot {db.reset_counters()} replay counter(s); restart kubusd")
+        return 0
+    finally:
+        db.close()
 
 
 def main(argv=None) -> int:
-    parser = argparse.ArgumentParser(prog="kubusd", description=__doc__)
+    parser = argparse.ArgumentParser(
+        prog="kubusd", description="Lichtfabriek Pi daemon")
     sub = parser.add_subparsers(dest="cmd", required=True)
-
-    for name in ("run", "sim", "smoke"):
-        p = sub.add_parser(name)
-        p.add_argument("--config", "-c", default=None,
-                       help="path to .env (default: env vars)")
-        p.set_defaults(func={"run": cmd_run, "sim": cmd_sim, "smoke": cmd_smoke}[name])
-
+    commands = {"run": cmd_run, "sim": cmd_sim, "smoke": cmd_smoke,
+                "keygen": cmd_keygen, "reset-counters": cmd_reset_counters}
+    for name, func in commands.items():
+        p = sub.add_parser(name, help=(func.__doc__ or "").split("\n")[0] or None)
+        p.set_defaults(func=func)
+        if name != "keygen":
+            p.add_argument("--config", "-c", default=None,
+                           help="env file (default: the environment)")
+        if name == "smoke":
+            p.add_argument("--hold", type=float, default=0.4,
+                           help="seconds per output (default 0.4)")
     args = parser.parse_args(argv)
-    return args.func(args)
+    try:
+        return args.func(args)
+    except ConfigError as e:
+        # say what is wrong; the unit does not restart on this exit status
+        print(f"kubusd: configuration error: {e}", file=sys.stderr)
+        return EXIT_CONFIG
 
 
 if __name__ == "__main__":

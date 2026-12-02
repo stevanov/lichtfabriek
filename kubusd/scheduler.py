@@ -1,158 +1,134 @@
-"""kubusd sign scheduler.
+"""kubusd sign control: when the hammer sign runs (V5, V18).
 
-The sign runs a FIXED always-on animation of the 5 outputs (SPEC §C) — a
-hammer falling onto an always-on anvil, then sparks:
+The animation itself is fixed (`shared.animation.sign_frame`). This module
+decides whether the sign is lit at all:
 
-  output 0 = anvil    (always on)
-  output 1 = hammer pose 1: upright/vertical, raised high (head at top)
-  output 2 = hammer pose 2: tilted ~45° to the left, mid-swing
-  output 3 = hammer pose 3: nearly horizontal, pointing left, head resting
-             on the anvil top (impact pose)
-  output 4 = sparks: a few thin diagonal lines flashing up and to the left
-             of the head
+1. a manual override (on or off) wins while it lasts, at most OVERRIDE_TTL;
+2. otherwise, without a trustworthy clock, the sign is on (the Pi has no
+   RTC, so before the first time sync a schedule cannot be evaluated);
+3. otherwise the schedule decides; with no schedule the sign is on 24/7.
 
-Geometry: the hammer pivots around the BOTTOM END of its handle, which sits
-at the right side of the anvil's top face; the head is the far (upper) end
-and swings counterclockwise from straight up to pointing left.
-
-The loop (board never goes dark — only hammer pose + sparks change), total
-cycle ~3 s:
-
-  1. hammer upright/vertical, head at the top, handle down to the pivot
-  2. hammer tilted ~45° to the left, head upper-left (mid-swing)
-  3. hammer horizontal, pointing left, head resting on the anvil top
-     (impact pose), handle extending right
-  4. impact pose + sparks flash up-left of the head for a split second
-  5. sparks off, same frame as step 3 (impact pose, no sparks)
-  6. hammer JUMPS straight back to upright (step 1) — no gradual lift,
-     no in-between frames — and the loop repeats
-
-A time-based schedule + manual override gate whether the whole sign runs at
-all (V5, V18). Manual MQTT override wins over the schedule and expires after
-OVERRIDE_TTL. Without a synced clock the sign falls back to a defined
-default state (V18).
+`SignControl` keeps all of this in memory: the render loop reads it every
+frame and must not touch the database.
 """
 
 from __future__ import annotations
 
-import json
-import logging
-import threading
 import time
 from datetime import datetime
+from pathlib import Path
 
-log = logging.getLogger("kubusd.scheduler")
+from shared import animation
 
-OVERRIDE_TTL = 3600  # manual override expires after 1 h (V18)
+OVERRIDE_TTL = 3600.0  # a manual override ends after an hour (V18)
 
-# sign animation timings (seconds within one cycle) — SPEC §C constants.
-# The 6-step loop (raised → mid-swing → impact → impact+sparks → impact-rest
-# → JUMP back to raised) maps onto the 5 outputs; the board never goes dark
-# because the raised pose (or impact pose) is always lit between the swing
-# poses. Total cycle ≈ 3 s (Steven, 2026-11-26).
-CYCLE = 3.0
-RAISE_DURATION = 1.2   # pose 1: hammer upright, head at the top
-SWING_DURATION = 0.5   # pose 2: tilted ~45° to the left, mid-swing
-IMPACT_DURATION = 0.4  # pose 3: horizontal, pointing left, head on the anvil
-SPARK_DURATION = 0.5   # sparks flash up-left of the head, hammer stays in impact
-REST_DURATION = CYCLE - RAISE_DURATION - SWING_DURATION - IMPACT_DURATION - SPARK_DURATION
+# Before this the clock is certainly wrong: 2026-01-01 UTC, older than any
+# release of this code.
+CLOCK_FLOOR = 1767225600
+
+_TIMESYNC_DIR = Path("/run/systemd/timesync")
 
 
-def sign_sequence(now: float | None = None) -> list[bool]:
-    """The fixed 5-output sign animation at wall-clock time `now`.
+def clock_synced(now: float | None = None) -> bool:
+    """Can the wall clock be trusted?
 
-    Returns [anvil, pose1_raised, pose2_midswing, pose3_impact, sparks].
-    Loop: raised → mid-swing → impact → impact+sparks → impact (sparks off)
-    → JUMP back to raised. Anvil is always on; one of the three poses is
-    always lit — the board never goes dark.
+    False for an impossible date, and false while systemd-timesyncd runs but
+    has not synchronised since boot. Where timesyncd is not in use (RTC,
+    another NTP client, a dev machine) a plausible date is taken as correct.
     """
-    t = (now if now is not None else time.time()) % CYCLE
-    anvil = True
-    pose1 = 0.0 <= t < RAISE_DURATION
-    pose2 = RAISE_DURATION <= t < RAISE_DURATION + SWING_DURATION
-    impact_start = RAISE_DURATION + SWING_DURATION
-    pose3 = impact_start <= t  # stays lit through sparks + rest until the loop
-    sparks = impact_start + IMPACT_DURATION <= t < impact_start + IMPACT_DURATION + SPARK_DURATION
-    return [anvil, pose1, pose2, pose3, sparks]
+    now = time.time() if now is None else now
+    if now < CLOCK_FLOOR:
+        return False
+    try:
+        if _TIMESYNC_DIR.is_dir():
+            return (_TIMESYNC_DIR / "synchronized").exists()
+    except OSError:
+        pass
+    return True
 
 
-class SignScheduler:
-    def __init__(self, cfg, db, output):
-        self.cfg = cfg
-        self.db = db
-        self.output = output
-        self._running = False
-        self._thread = None
-        self._state_cache: dict | None = None
-        self._state_ts = 0.0
-
-    def start(self) -> None:
-        self._running = True
-        self._thread = threading.Thread(target=self._loop, daemon=True)
-        self._thread.start()
-
-    def stop(self) -> None:
-        self._running = False
-        if self._thread:
-            self._thread.join(timeout=2)
-
-    def _loop(self) -> None:
-        while self._running:
-            time.sleep(1.0)
-
-    def sign_enabled(self) -> bool:
-        """Is the sign allowed to run right now? (schedule + override, V5/V18)."""
-        return self._sign_on(self._state())
-
-    def sign_frame(self) -> list[bool]:
-        """The current sign outputs (all off when the sign is disabled)."""
-        if not self.sign_enabled():
-            return [False] * 5
-        return sign_sequence()
-
-    def _state(self) -> dict:
-        # cached: the render loop runs at frame rate — a per-frame SQLite read
-        # would hammer the SD card (review 2026-11-26). 5 s staleness is fine:
-        # overrides/schedules take effect within one cache cycle.
-        now = time.time()
-        if self._state_cache is None or now - self._state_ts >= 5.0:
-            self._state_cache = self.db.get_sign_state()
-            self._state_ts = now
-        return self._state_cache
-
-    def _sign_on(self, state: dict) -> bool:
-        # manual override, with expiry (V18)
-        override = state.get("sign_override")
-        if override == "1":
-            set_ts = float(state.get("sign_override_ts", 0) or 0)
-            if time.time() - set_ts < OVERRIDE_TTL:
-                return True
-            # expired -> fall through to schedule
-        elif override == "0":
-            set_ts = float(state.get("sign_override_ts", 0) or 0)
-            if time.time() - set_ts < OVERRIDE_TTL:
-                return False
-        # schedule (V18): no synced clock -> defined default (on)
-        sched = self._schedule(state)
-        if sched.get("enabled", True):
-            start, stop = sched.get("start", "18:00"), sched.get("stop", "23:00")
-            now = datetime.now().strftime("%H:%M")
-            # handle overnight ranges (stop < start)
-            if stop < start:
-                return now >= start or now < stop
-            return start <= now < stop
+def schedule_allows(schedule: dict | None, local_now: datetime) -> bool:
+    """Is the sign lit at `local_now` under `schedule` (canonical form)?"""
+    if not schedule or not schedule.get("enabled", True):
         return True
+    start = _minutes(schedule["start"])
+    stop = _minutes(schedule["stop"])
+    now = local_now.hour * 60 + local_now.minute
+    if start == stop:
+        return True
+    if start < stop:
+        return start <= now < stop
+    return now >= start or now < stop  # runs past midnight
 
-    def _schedule(self, state: dict) -> dict:
-        """Effective schedule: DB (MQTT runtime override) wins; the .env
-        SIGN_SCHEDULE applies when nothing was stored yet (review 2026-11-26:
-        the env schedule used to be parsed but never read)."""
-        try:
-            stored = json.loads(state.get("sign_schedule", "{}"))
-        except (ValueError, TypeError):
-            stored = {}
-        if stored:
-            return stored
-        if self.cfg is not None:
-            return self.cfg.sign_schedule_effective or {}
-        return {}
+
+def _minutes(hhmm: str) -> int:
+    return int(hhmm[:2]) * 60 + int(hhmm[3:])
+
+
+class SignControl:
+    _CACHE_SECONDS = 1.0
+
+    def __init__(self, tzinfo=None, schedule: dict | None = None,
+                 monotonic=time.monotonic, wall=time.time,
+                 clock_ok=clock_synced):
+        self._tz = tzinfo
+        self._monotonic = monotonic
+        self._wall = wall
+        self._clock_ok = clock_ok
+        self._schedule = schedule
+        self._override: tuple[bool, float] | None = None  # (on, deadline)
+        self._cache = (True, float("-inf"))               # (enabled, until)
+        self._started = monotonic()
+
+    # ---- written by the controller (MQTT thread) ----
+
+    @property
+    def schedule(self) -> dict | None:
+        return self._schedule
+
+    def set_schedule(self, schedule: dict | None) -> None:
+        self._schedule = schedule
+        self._cache = (True, float("-inf"))
+
+    def set_override(self, on: bool, seconds: float = OVERRIDE_TTL) -> None:
+        """Force the sign on or off for `seconds` from now."""
+        self._override = (on, self._monotonic() + min(seconds, OVERRIDE_TTL))
+        self._cache = (True, float("-inf"))
+
+    def override(self, now: float | None = None) -> tuple[bool, float] | None:
+        """The running override as (on, seconds left), or None."""
+        override = self._override
+        if override is None:
+            return None
+        left = override[1] - (self._monotonic() if now is None else now)
+        return (override[0], left) if left > 0 else None
+
+    # ---- read by the render loop ----
+
+    def enabled(self, now: float | None = None) -> bool:
+        now = self._monotonic() if now is None else now
+        value, until = self._cache
+        if now < until:
+            return value
+        value = self._evaluate(now)
+        self._cache = (value, now + self._CACHE_SECONDS)
+        return value
+
+    def _evaluate(self, now: float) -> bool:
+        override = self.override(now)
+        if override is not None:
+            return override[0]
+        schedule = self._schedule
+        if not schedule or not schedule.get("enabled", True):
+            return True
+        wall = self._wall()
+        if not self._clock_ok(wall):
+            return True
+        return schedule_allows(schedule, datetime.fromtimestamp(wall, self._tz))
+
+    def frame(self, now: float | None = None) -> list[bool]:
+        """The five sign outputs right now (all off while the sign is off)."""
+        now = self._monotonic() if now is None else now
+        if not self.enabled(now):
+            return [False] * len(animation.SIGN_OUTPUTS)
+        return animation.sign_frame(now - self._started)
